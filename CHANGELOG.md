@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- surfex `~> 0.11.0` (dev and test only): `mix surfex.status` reports exactly what it did under 0.10.0; `.surfex.exs` passes 0.11's key validation unchanged (#6).
 - CI runs the family's dependency advisories guard (`ci/advisories.exs`, with a reasoned allowlist that defaults empty), so a locked package with a security advisory, or a retired one, fails the pipeline (#4, macaw#214).
 
 ## v0.2.0 (2026-10-28)
