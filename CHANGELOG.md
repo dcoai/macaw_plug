@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- CI runs the family's dependency advisories guard (`ci/advisories.exs`, with a reasoned allowlist that defaults empty), so a locked package with a security advisory, or a retired one, fails the pipeline (#4, macaw#214).
+
 ## v0.2.0 (2026-10-28)
 
 - The macaw logo in the docs and the README (macaw#175).
