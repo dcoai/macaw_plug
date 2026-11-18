@@ -160,14 +160,23 @@ defmodule Macaw.Plug.SecurityHeaders do
         entries -> permissions_policy(entries)
       end
 
+    directives = merge_in_place(base.directives, csp)
+
+    headers =
+      base.headers
+      |> Map.put("permissions-policy", rendered)
+      |> Map.merge(Keyword.get(opts, :headers, %{}))
+
+    # Everything a response writes is built here, once (#15): the policy as a binary, cut
+    # where a response's script hashes go, and per scheme the headers to delete and the
+    # constant list to merge.
     %{
       csp_header: Map.fetch!(@csp_headers, csp_mode),
-      directives: merge_in_place(base.directives, csp),
-      headers:
-        base.headers
-        |> Map.put("permissions-policy", rendered)
-        |> Map.merge(Keyword.get(opts, :headers, %{})),
-      hsts: Keyword.get(opts, :hsts, @hsts)
+      directives: directives,
+      policy: render(directives),
+      splice: splice(directives),
+      https: writes(https_headers(headers, Keyword.get(opts, :hsts, @hsts))),
+      http: writes(Map.put(headers, "strict-transport-security", nil))
     }
   end
 
@@ -182,7 +191,7 @@ defmodule Macaw.Plug.SecurityHeaders do
     |> register_before_send(fn conn ->
       conn
       |> put_policy(config, conn.private.macaw_plug_script_hashes)
-      |> put_headers(headers(conn, config))
+      |> put_headers(scheme_writes(conn, config))
     end)
   end
 
@@ -205,11 +214,11 @@ defmodule Macaw.Plug.SecurityHeaders do
   them) and script hashes, which are added to `script-src`.
   """
   @spec policy(keyword(String.t()), [String.t()]) :: String.t()
-  def policy(directives \\ @directives, hashes \\ []) do
-    directives
-    |> add_hashes(hashes)
-    |> Enum.map_join("; ", fn {k, v} -> "#{name(k)} #{v}" end)
-  end
+  def policy(directives \\ @directives, hashes \\ [])
+
+  def policy(directives, []), do: render(directives)
+
+  def policy(directives, hashes), do: with_hashes(render(directives), splice(directives), hashes)
 
   @doc """
   The Permissions-Policy string for features and their allowlists (the
@@ -263,33 +272,48 @@ defmodule Macaw.Plug.SecurityHeaders do
 
   defp name(key), do: key |> Atom.to_string() |> String.replace("_", "-")
 
+  defp render(directives), do: Enum.map_join(directives, "; ", fn {k, v} -> "#{name(k)} #{v}" end)
+
   defp put_policy(conn, %{csp_header: nil}, _hashes), do: conn
 
-  defp put_policy(conn, %{csp_header: header, directives: directives}, hashes),
-    do: put_resp_header(conn, header, policy(directives, hashes))
+  defp put_policy(conn, %{csp_header: header, policy: policy, splice: splice}, hashes),
+    do: put_resp_header(conn, header, with_hashes(policy, splice, hashes))
 
   # Hashes go into script-src (#1). A policy without one falls back to
   # default-src in the browser, so script-src is written as default-src's
   # value plus the hashes, beside it. A policy with neither restricts no
   # script: a script-src of hashes alone would forbid every other script, so
   # none is invented.
-  defp add_hashes(directives, []), do: directives
-
-  defp add_hashes(directives, hashes) do
+  #
+  # So the policy with hashes is the policy cut in two where they go, `{before, after}`, or
+  # `nil` where they go nowhere, and a response joins the halves around its hashes (#15).
+  # script-src's duplicates go with the hashes, as they always did: the first is the one
+  # the hashes join.
+  defp splice(directives) do
     cond do
       Keyword.has_key?(directives, :script_src) ->
-        Keyword.update!(directives, :script_src, &Enum.join([&1 | hashes], " "))
+        {before, [script | rest]} = split_at(directives, :script_src)
+        {render(before ++ [script]), rest(Keyword.delete(rest, :script_src))}
 
       Keyword.has_key?(directives, :default_src) ->
-        {before, [{:default_src, value} = default | rest]} =
-          Enum.split_while(directives, fn {k, _} -> k != :default_src end)
-
-        before ++ [default, {:script_src, Enum.join([value | hashes], " ")} | rest]
+        {before, [{:default_src, value} = default | rest]} = split_at(directives, :default_src)
+        {render(before ++ [default, {:script_src, value}]), rest(rest)}
 
       true ->
-        directives
+        nil
     end
   end
+
+  defp split_at(directives, key), do: Enum.split_while(directives, fn {k, _} -> k != key end)
+
+  defp rest([]), do: ""
+  defp rest(directives), do: "; " <> render(directives)
+
+  defp with_hashes(policy, _splice, []), do: policy
+  defp with_hashes(policy, nil, _hashes), do: policy
+
+  defp with_hashes(_policy, {before, rest}, hashes),
+    do: IO.iodata_to_binary([before, Enum.map(hashes, &[?\s | &1]), rest])
 
   # Overrides replace an entry where it stands, so the header keeps one
   # order whatever is changed; new entries follow the defaults, and `nil`
@@ -300,21 +324,28 @@ defmodule Macaw.Plug.SecurityHeaders do
     |> Enum.reject(fn {_k, v} -> v == nil end)
   end
 
-  defp put_headers(conn, headers) do
-    Enum.reduce(headers, conn, fn
-      {name, nil}, conn -> delete_resp_header(conn, name)
-      {name, value}, conn -> put_resp_header(conn, name, value)
-    end)
+  # A header map as what a response does with it: the names it deletes (`nil`), and the
+  # list it merges, in the map's order. Names are distinct, so deleting first and merging
+  # after leaves the headers as writing them one by one did.
+  defp writes(headers) do
+    {for({name, nil} <- headers, do: name),
+     for({name, value} <- headers, value != nil, do: {name, value})}
   end
+
+  defp put_headers(conn, {deletes, merges}) do
+    deletes
+    |> Enum.reduce(conn, &delete_resp_header(&2, &1))
+    |> merge_resp_headers(merges)
+  end
+
+  defp scheme_writes(%Plug.Conn{scheme: :https}, %{https: writes}), do: writes
+  defp scheme_writes(_conn, %{http: writes}), do: writes
 
   # HSTS is one of the headers (#69): over https it starts from `hsts:`, and
   # `headers:` replaces or removes it like any other. Over http it is never
   # sent, since browsers ignore it there.
-  defp headers(%Plug.Conn{scheme: :https}, %{headers: headers, hsts: hsts}) when is_binary(hsts),
+  defp https_headers(headers, hsts) when is_binary(hsts),
     do: Map.merge(%{"strict-transport-security" => hsts}, headers)
 
-  defp headers(%Plug.Conn{scheme: :https}, %{headers: headers}), do: headers
-
-  defp headers(_conn, %{headers: headers}),
-    do: Map.put(headers, "strict-transport-security", nil)
+  defp https_headers(headers, _hsts), do: headers
 end

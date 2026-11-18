@@ -11,6 +11,8 @@ defmodule Macaw.Plug.MixProject do
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
+      # test/support holds files a test requires, never a test itself (#15).
+      test_ignore_filters: [&String.starts_with?(&1, "test/support/")],
       # A Hex package is built only from the clean, pushed release tag (dco-tek/macaw/macaw#190).
       aliases: ["hex.publish": ["cmd elixir ci/release_guard.exs #{@version}", "hex.publish"]],
       description:

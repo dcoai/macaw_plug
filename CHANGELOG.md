@@ -2,8 +2,8 @@
 
 ## Unreleased
 
+- `Macaw.Plug.SecurityHeaders` builds its policy and headers once, at `init/1`: a response writes the binary `init/1` rendered (with its script hashes joined in where they go) and merges a constant header list, byte for byte what it wrote before, at about half the reductions per response (#15).
 - **Behavior change:** `Macaw.Plug.RateLimit`'s default `:client_ip` key counts an IPv6 client by its /64 prefix, so every address in one /64 shares one bucket and the table holds a row per /64 seen; an IPv4 client, or an IPv4-mapped IPv6 one as its IPv4, is counted by its address as before (#16).
-
 - surfex `~> 0.11.0` (dev and test only): `mix surfex.status` reports exactly what it did under 0.10.0; `.surfex.exs` passes 0.11's key validation unchanged (#6).
 - CI runs the family's dependency advisories guard (`ci/advisories.exs`, with a reasoned allowlist that defaults empty), so a locked package with a security advisory, or a retired one, fails the pipeline (#4, macaw#214).
 

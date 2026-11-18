@@ -88,6 +88,23 @@ Each is written with `put_resp_header`, replacing any value of the same name a c
 every response through the plug carries content-security-policy and the five standard headers of §6
 ```
 
+### 4.1 Built once, at init {#plug-headers-once}
+
+**Everything a response writes is built by `init/1`, once,** and a response only writes it (#15):
+- **the policy** is rendered at `init/1` to one binary, and a response without script hashes writes that binary;
+- **a response with hashes** writes the policy as `init/1` cut it where they go (§3: after `script-src`'s value, or in the `script-src` written after `default-src`), joined around the hashes. A policy with neither directive is written unchanged;
+- **the headers** (§6, §9 and §5's HSTS, with `headers:` applied) are resolved at `init/1` for each scheme into the names to remove and a constant list to set, so a response removes those and merges that list.
+
+What is written is unchanged, byte for byte, from when the policy and the header map were built for each response (v0.2.0). Building them once halves the work of each response.
+
+```test:headers-once-identical
+property: for generated options (presets, directives, modes, features, headers, HSTS), either scheme, hashes put before and after the plug and headers a controller set, the response headers are byte-identical, in order, to v0.2.0's per-response build
+```
+
+```test:headers-once-cost
+with no options, a response's before_send work costs at most 500 reductions over http (v0.2.0's build cost about 720), and at most 600 over https with two hashes (about 810)
+```
+
 ## 5. HSTS over https only {#plug-headers-hsts}
 
 Over https (`conn.scheme == :https`) the response carries `strict-transport-security`, `max-age=31536000` by default. Over http it carries none, since a browser ignores it there. Behind a TLS-terminating proxy, `conn.scheme` is https only if the host rewrites it (`Plug.RewriteOn`, say).

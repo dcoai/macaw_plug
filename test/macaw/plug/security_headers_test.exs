@@ -1,10 +1,14 @@
+Code.require_file("../../support/security_headers_before.exs", __DIR__)
+
 defmodule Macaw.Plug.SecurityHeadersTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   import Plug.Test
   import Plug.Conn
 
   alias Macaw.Plug.SecurityHeaders
+  alias Macaw.Plug.SecurityHeadersBefore
 
   doctest SecurityHeaders
 
@@ -437,6 +441,106 @@ defmodule Macaw.Plug.SecurityHeadersTest do
           SecurityHeaders.permissions_policy(camera: [origin])
         end
       end
+    end
+  end
+
+  describe "built once at init (#15)" do
+    @csp_keys [:default_src, :script_src, :img_src, :worker_src, :report_uri]
+    @names [
+      "x-frame-options",
+      "referrer-policy",
+      "strict-transport-security",
+      "permissions-policy",
+      "content-security-policy",
+      "x-extra"
+    ]
+
+    defp value, do: string([?a..?z, ?', ?\s, ?:, ?-], max_length: 12)
+
+    defp options do
+      gen all(
+            preset <- member_of([[], [preset: :strict], [preset: :compatible]]),
+            csp <- list_of(tuple({member_of(@csp_keys), value()}), max_length: 4),
+            mode <-
+              member_of([[], [csp_mode: :enforce], [csp_mode: :report_only], [csp_mode: :off]]),
+            permissions <-
+              list_of(
+                tuple(
+                  {member_of([:camera, :usb, :midi, :display_capture]),
+                   member_of([:none, :self, :all, nil, [:self, "https://a.example"]])}
+                ),
+                max_length: 3
+              ),
+            headers <- map_of(member_of(@names), one_of([value(), constant(nil)]), max_length: 3),
+            hsts <- member_of([[], [hsts: "max-age=60"], [hsts: nil], [hsts: false]])
+          ) do
+        preset ++ [csp: csp] ++ mode ++ [permissions: permissions, headers: headers] ++ hsts
+      end
+    end
+
+    # A response through `plug`'s init/1 and call/2: hashes put before and after the plug
+    # ran, headers a controller set, then sent.
+    defp response(plug, opts, scheme, early, late, set) do
+      conn(:get, "/")
+      |> Map.put(:scheme, scheme)
+      |> then(
+        &Enum.reduce(early, &1, fn body, conn -> SecurityHeaders.put_script_hash(conn, body) end)
+      )
+      |> plug.call(plug.init(opts))
+      |> then(
+        &Enum.reduce(late, &1, fn body, conn -> SecurityHeaders.put_script_hash(conn, body) end)
+      )
+      |> then(
+        &Enum.reduce(set, &1, fn {name, value}, conn -> put_resp_header(conn, name, value) end)
+      )
+      |> send_resp(200, "ok")
+      |> Map.fetch!(:resp_headers)
+    end
+
+    @tag verifies: "headers-once-identical"
+    property "every response's headers are byte-identical to the per-response build's" do
+      check all(
+              opts <- options(),
+              scheme <- member_of([:http, :https]),
+              early <- list_of(value(), max_length: 2),
+              late <- list_of(value(), max_length: 3),
+              set <- list_of(tuple({member_of(@names), value()}), max_length: 3)
+            ) do
+        assert response(SecurityHeaders, opts, scheme, early, late, set) ==
+                 response(SecurityHeadersBefore, opts, scheme, early, late, set)
+      end
+    end
+
+    # Reductions this process spends sending 100 responses through `config`, less 100 bare
+    # sends: the per-response work of the before_send callback alone.
+    defp cost(config, scheme, bodies) do
+      through =
+        for _ <- 1..100 do
+          conn = conn(:get, "/") |> Map.put(:scheme, scheme) |> SecurityHeaders.call(config)
+          Enum.reduce(bodies, conn, &SecurityHeaders.put_script_hash(&2, &1))
+        end
+
+      bare = for _ <- 1..100, do: conn(:get, "/")
+      div(reductions(through) - reductions(bare), 100)
+    end
+
+    defp reductions(conns) do
+      {:reductions, before} = Process.info(self(), :reductions)
+      Enum.each(conns, &send_resp(&1, 200, ""))
+      {:reductions, done} = Process.info(self(), :reductions)
+      done - before
+    end
+
+    @tag verifies: "headers-once-cost"
+    test "a response writes the policy and headers init/1 built, within a reduction budget" do
+      config = SecurityHeaders.init([])
+
+      # the per-response build cost about 720 and 810 reductions; built once, about 380 and 460
+      assert cost(config, :http, []) <= 500
+      assert cost(config, :https, ["a()", "b()"]) <= 600
+
+      # the policy a response without hashes writes is the binary init/1 built
+      assert config.policy == @closed
     end
   end
 end
