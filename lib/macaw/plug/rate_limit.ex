@@ -12,7 +12,9 @@ defmodule Macaw.Plug.RateLimit do
       children = [Macaw.Plug.RateLimit.Table, ...]
 
   Then limit with the plug, keyed by the client's address (after
-  `Macaw.Plug.ClientIp`) unless told otherwise:
+  `Macaw.Plug.ClientIp`) unless told otherwise: an IPv4 client by its address,
+  an IPv6 client by its /64 prefix, the block one host normally holds, so
+  rotating addresses within it earns no fresh bucket:
 
       plug Macaw.Plug.RateLimit, id: :api, rate: {50, :second}, burst: 200
 
@@ -32,6 +34,7 @@ defmodule Macaw.Plug.RateLimit do
   import Plug.Conn
 
   alias __MODULE__.Table
+  alias Macaw.Plug.Ip
 
   @periods %{second: 1_000_000, minute: 60_000_000, hour: 3_600_000_000}
 
@@ -112,8 +115,18 @@ defmodule Macaw.Plug.RateLimit do
     end
   end
 
-  defp key(conn, :client_ip), do: conn.remote_ip
+  defp key(conn, :client_ip), do: client_key(conn.remote_ip)
   defp key(conn, {m, f}), do: apply(m, f, [conn])
+
+  # An IPv6 host normally holds a whole /64 (RFC 6177), so it could rotate addresses
+  # within it for a fresh bucket, and a fresh row, each (#16). An IPv6 client is counted
+  # by its /64; an IPv4 one, or an IPv4-mapped IPv6 one as its IPv4, by its address.
+  defp client_key(ip) do
+    case Ip.normalize(ip) do
+      {a, b, c, d, _, _, _, _} -> {a, b, c, d, 0, 0, 0, 0}
+      ipv4 -> ipv4
+    end
+  end
 
   defp clock(:monotonic), do: System.monotonic_time(:microsecond)
   defp clock(now) when is_function(now, 0), do: now.()

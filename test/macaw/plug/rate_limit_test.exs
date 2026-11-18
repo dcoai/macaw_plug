@@ -254,6 +254,60 @@ defmodule Macaw.Plug.RateLimitTest do
       assert RateLimit.call(conn, opts).status == 429
     end
 
+    @tag verifies: "rate-ipv6-one-64"
+    test "two IPv6 addresses in one /64 share a bucket, and one row" do
+      opts = [id: make_ref(), rate: {1, :minute}, now: fn -> 0 end]
+      refute run(opts, {0x2001, 0xDB8, 1, 2, 0, 0, 0, 1}).halted
+      assert run(opts, {0x2001, 0xDB8, 1, 2, 0xFFFF, 0, 0, 9}).status == 429
+
+      assert [{{_, {0x2001, 0xDB8, 1, 2, 0, 0, 0, 0}}, _}] =
+               :ets.match_object(Table, {{opts[:id], :_}, :_})
+    end
+
+    @tag verifies: "rate-ipv6-other-64"
+    test "IPv6 addresses in different /64s have a bucket each" do
+      opts = [id: make_ref(), rate: {1, :minute}, now: fn -> 0 end]
+      refute run(opts, {0x2001, 0xDB8, 1, 2, 0, 0, 0, 1}).halted
+      refute run(opts, {0x2001, 0xDB8, 1, 3, 0, 0, 0, 1}).halted
+    end
+
+    @tag verifies: "rate-ipv4-by-address"
+    test "an IPv4 client is counted by its address, as before" do
+      opts = [id: make_ref(), rate: {1, :minute}, now: fn -> 0 end]
+      refute run(opts, {203, 0, 113, 9}).halted
+      refute run(opts, {203, 0, 113, 10}).halted
+      assert run(opts, {203, 0, 113, 9}).status == 429
+    end
+
+    @tag verifies: "rate-ipv4-mapped"
+    test "an IPv4-mapped IPv6 address is counted as its IPv4" do
+      opts = [id: make_ref(), rate: {1, :minute}, now: fn -> 0 end]
+      refute run(opts, {203, 0, 113, 9}).halted
+      assert run(opts, {0, 0, 0, 0, 0, 0xFFFF, 0xCB00, 0x7109}).status == 429
+    end
+
+    @tag verifies: "plug-rate-ipv6"
+    test "the client key: IPv4 by address, IPv4-mapped as its IPv4, IPv6 by its /64, so rows follow the /64s seen" do
+      opts = [id: make_ref(), rate: {1_000, :second}, burst: 1_000, now: fn -> 0 end]
+
+      # 200 addresses rotated within two /64s are two rows
+      for net <- [2, 3],
+          host <- 1..100,
+          do: refute(run(opts, {0x2001, 0xDB8, 1, net, host, 0, host, host}).halted)
+
+      run(opts, {203, 0, 113, 9})
+      run(opts, {0, 0, 0, 0, 0, 0xFFFF, 0xCB00, 0x7109})
+
+      keys = for {{_, key}, _} <- :ets.match_object(Table, {{opts[:id], :_}, :_}), do: key
+
+      assert Enum.sort(keys) ==
+               Enum.sort([
+                 {0x2001, 0xDB8, 1, 2, 0, 0, 0, 0},
+                 {0x2001, 0xDB8, 1, 3, 0, 0, 0, 0},
+                 {203, 0, 113, 9}
+               ])
+    end
+
     @tag verifies: "rate-plug-key-on-limit"
     test "takes a key function and an on_limit answer" do
       opts = [

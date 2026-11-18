@@ -63,7 +63,7 @@ rate {1, :minute}: allowed at 0; refused at 0 with {:error, 60}; refused 1 µs b
 ## 4. The plug {#plug-rate-plug}
 
 `Macaw.Plug.RateLimit.init/1` takes `:id` (required), `:rate` and `:burst` (as `new/2`, raising as it does), and:
-- **`:key`**, what requests are counted by: `:client_ip` (the default) counts by `conn.remote_ip`, the client's address once `Macaw.Plug.ClientIp` has run ([01 §4](01-client-ip.md#plug-client-ip-call)); `{module, function}` counts by `module.function(conn)`, any term (a token, a user, a route);
+- **`:key`**, what requests are counted by: `:client_ip` (the default) counts by `conn.remote_ip`, the client's address once `Macaw.Plug.ClientIp` has run ([01 §4](01-client-ip.md#plug-client-ip-call)), an IPv6 address by its /64 (§4.2); `{module, function}` counts by `module.function(conn)`, any term (a token, a user, a route);
 - **`:on_limit`**, `{module, function}` answering a refused request instead of the default;
 - **`:now`**, the clock: `:monotonic` (the default) or a zero-arity function returning monotonic microseconds, for a test.
 
@@ -86,6 +86,31 @@ Plug may run `init/1` at compile time and embed its result in the compiled pipel
 
 ```test:rate-clock-per-call
 two requests through one init/1 result read the :now function at each call: with a clock that advances by a minute between them, rate {1, :minute} allows both
+```
+
+### 4.2 An IPv6 client is counted by its /64 {#plug-rate-ipv6}
+
+An IPv6 host normally holds a whole /64, the standard allocation for one network (RFC 6177), so it can rotate addresses within it at will. Counted by the full address, each rotated address would get a fresh bucket and add a row, so the limit could be evaded and the table, and its sweep (§5), would grow with the attacker's address count (#16). So the `:client_ip` key is:
+- **an IPv4 address,** the address itself;
+- **an IPv4-mapped IPv6 address** (`::ffff:203.0.113.5`), its IPv4 form ([01 §1.3](01-client-ip.md#plug-ip-normalize)), so one client is one bucket however the socket reported it;
+- **any other IPv6 address,** its /64 prefix, the address with its low 64 bits zero: every address in one /64 shares one bucket, and the table holds one row per /64 seen, not per address.
+
+There is no setting for the prefix. A /64 is what one network holds, so the plug applies it without one. A too-short prefix would limit neighbors together; a too-long one is the old behavior. A host behind a carrier that hands out longer prefixes is a policy question for its admin, and it can count by its own key (`key: {module, function}`) meanwhile.
+
+```test:rate-ipv6-one-64
+2001:db8:1:2::1 and 2001:db8:1:2:ffff::9, one /64, share a bucket: with rate {1, :minute} the second is refused, and the table holds one row for both
+```
+
+```test:rate-ipv6-other-64
+2001:db8:1:2::1 and 2001:db8:1:3::1, different /64s, have a bucket each: with rate {1, :minute} both are allowed
+```
+
+```test:rate-ipv4-by-address
+203.0.113.9 and 203.0.113.10 have a bucket each, as before: with rate {1, :minute} both are allowed and the second request from 203.0.113.9 is refused
+```
+
+```test:rate-ipv4-mapped
+::ffff:203.0.113.9 shares 203.0.113.9's bucket: with rate {1, :minute}, one request from each, the second is refused
 ```
 
 ## 5. The table and its sweep {#plug-rate-table}
