@@ -49,9 +49,14 @@ A dual-stack listener can report an IPv4 peer as an IPv4-mapped IPv6 address (`:
 
 - `Macaw.Plug.Ip.in_cidr?/2` is true when the address and the network agree in their first `prefix` bits. **Families never match each other:** an IPv4 address is in no IPv6 CIDR and the reverse. A /0 matches every address of its family.
 - `Macaw.Plug.Ip.in_any?/2` normalizes the address, then is true when it is in any of the CIDRs; with none, it is false.
+- **A CIDR is compiled once for membership** (#24). `Macaw.Plug.Ip.compile/1` turns `{network, prefix}` into a block, `{family, network, mask}`: `:inet` or `:inet6`, the network as an integer with the bits past the prefix cleared, and the prefix's mask. `in_any?/2` takes blocks as well as `{network, prefix}` CIDRs: it turns the address into an integer once, and a block is then one `band` and one compare, never a mask or an integer built per check. A block decides every address as its CIDR does. `Macaw.Plug.Ip.block?/1` is true for a well-formed block: a family, a mask whose set bits lead and fit its width, and a network with no bit set outside the mask.
 
 ```test:ip-membership
 {10, 9, 9, 9} is in {{10, 0, 0, 0}, 8} and not in {{11, 0, 0, 0}, 8}; an IPv4 address is never in an IPv6 CIDR; an IPv4-mapped address is in its IPv4 CIDR through in_any?/2; in_any?/2 with no CIDRs is false
+```
+
+```test:client-ip-compiled
+property: over generated addresses (IPv4, IPv6 and IPv4-mapped) and lists of CIDRs of both families with any prefix, in_any?/2 of the compiled blocks, in_any?/2 and in_cidr?/2 of the CIDRs, resolve/3 and the plug, static or dynamic, raw or compiled, decide as the per-check membership before #24 did
 ```
 
 ### 1.5 Formatting {#plug-ip-to-string}
@@ -108,8 +113,18 @@ two x-forwarded-for headers, "198.51.100.7" then "203.0.113.9", behind a trusted
 
 `Macaw.Plug.ClientIp.config/1` takes `:trusted_proxies` and answers `{:ok, config}`, or `{:error, faults}` naming every entry it can't parse ([00 §5](00-overview.md#plug-errors)); `Macaw.Plug.ClientIp.config!/1` answers the config or raises `ArgumentError` with the faults' words, one per line, and `init/1` answers `config!/1`, so a malformed list fails where the pipeline is built. `:trusted_proxies` is:
 - **absent, it is `[]`: none trusted.** Every client is then its peer: behind a reverse proxy every visitor looks like the proxy, wrong but never spoofable (macaw_compose#34, owner decision);
-- **a static list** of CIDR strings or single addresses (§1.2), or `{address, prefix}` tuples, taken as they are when the address is an address tuple and the prefix within its family's (0..32, 0..128). It is parsed once, by `config/1`. A malformed string is a fault at its index, `{[:trusted_proxies, i], :invalid, words}`, its words `"trusted_proxies: "` followed by `Macaw.Plug.Ip.parse_cidr/1`'s message naming it; an entry of any other shape, `"trusted_proxies: <entry> is not an address or a CIDR"`. Anything but a list or `{module, function, args}` is a fault at `[:trusted_proxies]`;
-- **`{module, function, args}`** (all three of the right types) returning such a list, called on **every request**, for a list that changes at runtime. Its result is parsed on every request. **A malformed entry is dropped and reported, never raised** (macaw_compose#69), and so is an answer that isn't a list, as one bad entry that trusts nothing (#7): the event `[:macaw_plug, :client_ip, :bad_proxy_entry]` is emitted with `%{count: 1}` and `%{entry: entry, reason: reason}`, the default logger (§5.1) logs it, and the request is resolved against the remaining entries. A proxy list that can't be read must never take the site down, and an entry that can't be parsed can't be trusted.
+- **a static list** of CIDR strings or single addresses (§1.2), or `{address, prefix}` tuples, taken as they are when the address is an address tuple and the prefix within its family's (0..32, 0..128), or blocks (§1.4). It is parsed and compiled once, by `config/1`, so a request checks each entry with one integer compare. A malformed string is a fault at its index, `{[:trusted_proxies, i], :invalid, words}`, its words `"trusted_proxies: "` followed by `Macaw.Plug.Ip.parse_cidr/1`'s message naming it; an entry of any other shape, `"trusted_proxies: <entry> is not an address or a CIDR"`. Anything but a list or `{module, function, args}` is a fault at `[:trusted_proxies]`;
+- **`{module, function, args}`** (all three of the right types) returning such a list, called on **every request**, for a list that changes at runtime. A raw answer is parsed and compiled on every request; an answer of blocks is used as it is, so a host that compiles its list once where it keeps it, with `compile/1`, pays no parse per request. No answer is remembered across requests: the library holds no state of its own. **A malformed entry is dropped and reported, never raised** (macaw_compose#69), and so is an answer that isn't a list, as one bad entry that trusts nothing (#7): the event `[:macaw_plug, :client_ip, :bad_proxy_entry]` is emitted with `%{count: 1}` and `%{entry: entry, reason: reason}`, the default logger (§5.1) logs it, and the request is resolved against the remaining entries. A proxy list that can't be read must never take the site down, and an entry that can't be parsed can't be trusted.
+
+`Macaw.Plug.ClientIp.compile/1` compiles a trusted-proxy list: `{:ok, blocks}`, or `{:error, faults}` naming every entry it can't parse, the faults and words `config/1` gives for a static list, which it compiles with it. An entry that is already a block is kept as it is; a three-tuple that is no block (§1.4) is an entry of another shape, so a dynamic answer carrying one drops and reports it.
+
+```test:client-ip-compile
+compile/1 answers the blocks of strings, {address, prefix} tuples and blocks, the blocks config/1 keeps, or config/1's faults at each bad entry's index; a dynamic answer of blocks resolves as its CIDRs do, and a three-tuple that is no block is a bad entry
+```
+
+```test:client-ip-compiled-cost
+with ten trusted CIDRs of both families, a request through a trusted peer and one trusted hop costs a bounded count of reductions per request: static, dynamic raw, and dynamic answering compile/1's blocks
+```
 
 ```test:client-ip-dynamic-bad-entry
 a dynamic list returning ["10.0.0.0/8", "not-a-cidr"] still resolves a request from 10.0.0.5 forwarding for 203.0.113.9 to 203.0.113.9, and emits bad_proxy_entry with entry "not-a-cidr"

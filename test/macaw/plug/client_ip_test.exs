@@ -1,10 +1,16 @@
+Code.require_file("../../support/ip_before.exs", __DIR__)
+
 defmodule Macaw.Plug.ClientIpTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
   import Plug.Test
+  import Bitwise
 
-  alias Macaw.Plug.{ClientIp, Ip}
+  alias Macaw.Plug.{ClientIp, Ip, IpBefore}
+
+  doctest Ip
+  doctest ClientIp
 
   @proxies ["10.0.0.0/8", "fd00::/8"]
 
@@ -446,6 +452,147 @@ defmodule Macaw.Plug.ClientIpTest do
 
       assert length(String.split(log, untrusted)) == 2
       assert length(String.split(log, bad)) == 2
+    end
+  end
+
+  describe "compiled CIDRs (#24)" do
+    @ten [
+      "192.168.0.0/16",
+      "172.16.0.0/12",
+      "100.64.0.0/10",
+      "fd00::/8",
+      "fe80::/10",
+      "2001:db8::/32",
+      "198.18.0.0/15",
+      "169.254.0.0/16",
+      "127.0.0.0/8",
+      "10.0.0.0/8"
+    ]
+
+    def answer(answer), do: answer
+
+    defp compiled! do
+      assert Code.ensure_loaded?(ClientIp) and function_exported?(ClientIp, :compile, 1),
+             "ClientIp.compile/1 compiles a trusted-proxy list"
+    end
+
+    # A CIDR of either family with any prefix, and an address of either family, an
+    # IPv4-mapped one among them, drawn near the CIDRs so that many are inside.
+    defp cidr,
+      do: one_of([tuple({ip4(), integer(0..32)}), tuple({ip6(), integer(0..128)})])
+
+    defp address(cidrs) do
+      near = for {network, _} <- cidrs, do: constant(network)
+
+      mapped =
+        map(ip4(), fn {a, b, c, d} -> {0, 0, 0, 0, 0, 0xFFFF, a <<< 8 ||| b, c <<< 8 ||| d} end)
+
+      one_of([ip4(), ip6(), mapped | near])
+    end
+
+    @tag verifies: "client-ip-compiled"
+    property "client-ip-compiled: blocks decide every address as the CIDRs did, and so does the plug" do
+      compiled!()
+
+      check all(
+              cidrs <- list_of(cidr(), max_length: 10),
+              ip <- address(cidrs),
+              hops <- list_of(address(cidrs), max_length: 4),
+              peer <- address(cidrs)
+            ) do
+        {:ok, blocks} = ClientIp.compile(cidrs)
+        assert blocks == Enum.map(cidrs, &Ip.compile/1)
+        assert Ip.in_any?(ip, blocks) == IpBefore.in_any?(ip, cidrs)
+        assert Ip.in_any?(ip, cidrs) == IpBefore.in_any?(ip, cidrs)
+        for cidr <- cidrs, do: assert(Ip.in_cidr?(ip, cidr) == IpBefore.in_cidr?(ip, cidr))
+
+        xff = Enum.map(hops, &Ip.to_string/1)
+        client = IpBefore.resolve(peer, xff, cidrs)
+        assert ClientIp.resolve(peer, xff, blocks) == client
+
+        for opts <- [cidrs, {__MODULE__, :answer, [cidrs]}, {__MODULE__, :answer, [blocks]}] do
+          assert call(peer, Enum.join(xff, ", "), trusted_proxies: opts).remote_ip == client
+        end
+      end
+    end
+
+    @tag verifies: "client-ip-compile"
+    test "client-ip-compile: compile/1 answers blocks or config/1's faults; a dynamic answer of blocks is used as it is" do
+      compiled!()
+
+      assert ClientIp.compile(["10.0.0.0/8", {{192, 0, 2, 7}, 24}, "fd00::/8"]) ==
+               {:ok,
+                [
+                  {:inet, 0x0A000000, 0xFF000000},
+                  {:inet, 0xC0000200, 0xFFFFFF00},
+                  {:inet6, 0xFD <<< 120, 0xFF <<< 120}
+                ]}
+
+      assert {:ok, {:static, blocks}} = ClientIp.config(trusted_proxies: @proxies)
+      assert ClientIp.compile(@proxies) == {:ok, blocks}
+      assert ClientIp.compile(blocks) == {:ok, blocks}
+
+      assert ClientIp.compile(["10.0.0.0/40", "10.0.0.0/8", 42]) ==
+               {:error,
+                [
+                  {[:trusted_proxies, 0], :invalid,
+                   ~s(trusted_proxies: "10.0.0.0/40" has a prefix outside 0..32)},
+                  {[:trusted_proxies, 2], :invalid,
+                   "trusted_proxies: 42 is not an address or a CIDR"}
+                ]}
+
+      opts = [trusted_proxies: {__MODULE__, :answer, [blocks]}]
+      assert call({10, 0, 0, 5}, "203.0.113.9", opts).remote_ip == {203, 0, 113, 9}
+
+      # A three-tuple that is no block is a bad entry: a network with bits past its mask, a
+      # mask that is no prefix's, a family that isn't one.
+      ref =
+        :telemetry_test.attach_event_handlers(self(), [
+          [:macaw_plug, :client_ip, :bad_proxy_entry]
+        ])
+
+      for bad <- [{:inet, 0x0A000001, 0xFF000000}, {:inet, 0, 0x0F000000}, {:ipx, 0, 0}] do
+        opts = [trusted_proxies: {__MODULE__, :answer, [[bad]]}]
+        assert call({10, 0, 0, 5}, "203.0.113.9", opts).remote_ip == {10, 0, 0, 5}
+
+        assert_receive {[:macaw_plug, :client_ip, :bad_proxy_entry], ^ref, %{count: 1},
+                        %{entry: ^bad}}
+      end
+    end
+
+    # Reductions this process spends per request in call/2, less the walk over the conns.
+    defp per_request(config, conns) do
+      {:reductions, before} = Process.info(self(), :reductions)
+      Enum.each(conns, &ClientIp.call(&1, config))
+      {:reductions, through} = Process.info(self(), :reductions)
+      Enum.each(conns, &Function.identity/1)
+      {:reductions, done} = Process.info(self(), :reductions)
+      div(through - before - (done - through), length(conns))
+    end
+
+    @tag verifies: "client-ip-compiled-cost"
+    test "client-ip-compiled-cost: a request checks ten trusted CIDRs within a reduction budget" do
+      conns =
+        for _ <- 1..100 do
+          %{conn(:get, "/") | remote_ip: {10, 0, 0, 5}}
+          |> Plug.Conn.put_req_header("x-forwarded-for", "203.0.113.9, 10.1.2.3")
+        end
+
+      static = ClientIp.init(trusted_proxies: @ten)
+      raw = ClientIp.init(trusted_proxies: {__MODULE__, :answer, [@ten]})
+
+      # Counted 2026-11-18 (#24), a trusted peer forwarding through one trusted hop, ten
+      # CIDRs of both families with the match last: per request 1,423 reductions static and
+      # 2,513 with a raw dynamic answer, each check building its mask and both integers;
+      # compiled at init/1, 299 static, 1,493 raw (compiled on the call) and 395 for a
+      # dynamic answer of compile/1's blocks. The bounds leave a sixth for drift.
+      assert per_request(static, conns) <= 350
+      assert per_request(raw, conns) <= 1_750
+
+      compiled!()
+      {:ok, blocks} = ClientIp.compile(@ten)
+      compiled = ClientIp.init(trusted_proxies: {__MODULE__, :answer, [blocks]})
+      assert per_request(compiled, conns) <= 460
     end
   end
 

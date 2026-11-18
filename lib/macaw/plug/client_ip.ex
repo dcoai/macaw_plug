@@ -16,7 +16,10 @@ defmodule Macaw.Plug.ClientIp do
   proxy, which is wrong but never spoofable. The `:trusted_proxies` option
   takes CIDRs or single addresses, or `{module, function, args}` returning
   them, called on every request, for a list that changes at runtime. A
-  malformed entry raises at `init/1`, naming it.
+  malformed entry raises at `init/1`, naming it. `init/1` compiles a static
+  list once (`compile/1`), so a request checks each proxy with one integer
+  compare; a dynamic function's raw answer is compiled on each call, and one
+  that answers what `compile/1` built is used as it is.
 
   **A forwarded request from an untrusted peer** (it sent `X-Forwarded-For`,
   but its address isn't trusted) is served as usual, with the header
@@ -37,7 +40,10 @@ defmodule Macaw.Plug.ClientIp do
   @bad_entry [:macaw_plug, :client_ip, :bad_proxy_entry]
 
   @typedoc "What `init/1` answers and `call/2` takes."
-  @type config :: {:static, [Ip.cidr()]} | {:dynamic, {module(), atom(), list()}}
+  @type config :: {:static, [Ip.block()]} | {:dynamic, {module(), atom(), list()}}
+
+  @typedoc "A trusted-proxy entry: a CIDR string or address, `{address, prefix}`, or a block."
+  @type entry :: String.t() | Ip.cidr() | Ip.block()
 
   @doc """
   The plug's config from its options: `{:ok, config}`, or `{:error, faults}`
@@ -50,7 +56,7 @@ defmodule Macaw.Plug.ClientIp do
         {:ok, {:dynamic, {m, f, a}}}
 
       list when is_list(list) ->
-        static(list)
+        with {:ok, blocks} <- compile(list), do: {:ok, {:static, blocks}}
 
       other ->
         {:error,
@@ -76,6 +82,30 @@ defmodule Macaw.Plug.ClientIp do
     end
   end
 
+  @doc """
+  A trusted-proxy list compiled for membership: `{:ok, blocks}`, each entry an
+  `t:Macaw.Plug.Ip.block/0`, or `{:error, faults}` naming every entry it can't parse, as
+  `config/1` names them. `config/1` compiles a static list with it. A dynamic
+  `:trusted_proxies` function can answer the blocks, compiled once where the host keeps its
+  list, so no request parses them; a block is taken as it is, and any other entry is
+  parsed and compiled on the call that answers it.
+
+      iex> Macaw.Plug.ClientIp.compile(["10.0.0.0/8", "192.0.2.1"])
+      {:ok, [{:inet, 0x0A000000, 0xFF000000}, {:inet, 0xC0000201, 0xFFFFFFFF}]}
+  """
+  @spec compile([entry()]) :: {:ok, [Ip.block()]} | {:error, [Fault.t(), ...]}
+  def compile(list) when is_list(list) do
+    parsed = Enum.with_index(list, fn entry, i -> {i, block(entry)} end)
+
+    case for(
+           {i, {:error, reason}} <- parsed,
+           do: {[:trusted_proxies, i], :invalid, "trusted_proxies: #{reason}"}
+         ) do
+      [] -> {:ok, for({_i, {:ok, block}} <- parsed, do: block)}
+      faults -> {:error, faults}
+    end
+  end
+
   @impl true
   def init(opts), do: config!(opts)
 
@@ -88,7 +118,7 @@ defmodule Macaw.Plug.ClientIp do
   The client address for a peer, its `X-Forwarded-For` entries (left to
   right, as sent) and the trusted CIDRs.
   """
-  @spec resolve(Ip.ip(), [String.t()], [Ip.cidr()]) :: Ip.ip()
+  @spec resolve(Ip.ip(), [String.t()], [Ip.cidr() | Ip.block()]) :: Ip.ip()
   def resolve(peer, forwarded, trusted) do
     peer = Ip.normalize(peer)
 
@@ -176,16 +206,17 @@ defmodule Macaw.Plug.ClientIp do
     |> Plug.Conn.put_private(:macaw_plug_peer, peer)
   end
 
-  # A dynamic list is read per request, so a bad entry can't fail at init/1.
+  # A dynamic list is read per request, so a bad entry can't fail at init/1. A block,
+  # what compile/1 built, is taken as it is; any other entry is compiled here.
   # It is dropped and reported, and the request is served without it: a
   # proxy list that can't be read must never take the site down, and an
   # entry that can't be parsed can't be trusted (#69).
   # An answer that isn't a list is one bad entry: nothing in it is trusted.
   defp dynamic_cidrs(list) when is_list(list) do
     Enum.flat_map(list, fn entry ->
-      case parse_entry(entry) do
-        {:ok, cidr} ->
-          [cidr]
+      case block(entry) do
+        {:ok, block} ->
+          [block]
 
         {:error, reason} ->
           :telemetry.execute(@bad_entry, %{count: 1}, %{entry: entry, reason: reason})
@@ -200,6 +231,12 @@ defmodule Macaw.Plug.ClientIp do
     []
   end
 
+  defp block(entry) do
+    if Ip.block?(entry),
+      do: {:ok, entry},
+      else: with({:ok, cidr} <- parse_entry(entry), do: {:ok, Ip.compile(cidr)})
+  end
+
   # A `{address, prefix}` tuple is taken as it is only when it is one: an address tuple
   # and a prefix its family has, so a malformed one never reaches the membership test.
   defp parse_entry({ip, prefix} = cidr) when is_tuple(ip) and is_integer(prefix) do
@@ -210,16 +247,4 @@ defmodule Macaw.Plug.ClientIp do
 
   defp parse_entry(text) when is_binary(text), do: Ip.parse_cidr(text)
   defp parse_entry(other), do: {:error, "#{inspect(other)} is not an address or a CIDR"}
-
-  defp static(list) do
-    parsed = Enum.with_index(list, fn entry, i -> {i, parse_entry(entry)} end)
-
-    case for(
-           {i, {:error, reason}} <- parsed,
-           do: {[:trusted_proxies, i], :invalid, "trusted_proxies: #{reason}"}
-         ) do
-      [] -> {:ok, {:static, for({_i, {:ok, cidr}} <- parsed, do: cidr)}}
-      faults -> {:error, faults}
-    end
-  end
 end
