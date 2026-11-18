@@ -15,7 +15,8 @@ defmodule Macaw.Plug.Ip do
   @doc "Parses an address string to a normalized tuple, or returns nil."
   @spec parse(String.t()) :: ip() | nil
   def parse(text) when is_binary(text) do
-    case :inet.parse_strict_address(String.to_charlist(String.trim(text))) do
+    # Bytes, not UTF-8: a header can carry any byte, and no address has one outside ASCII.
+    case :inet.parse_strict_address(:erlang.binary_to_list(String.trim(text))) do
       {:ok, ip} -> normalize(ip)
       {:error, _} -> nil
     end

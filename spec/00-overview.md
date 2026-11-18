@@ -1,6 +1,10 @@
 # 00 — Overview {#plug-overview}
 
+<!-- surfex: class orientation -->
+
 ## 1. What macaw_plug holds {#plug-holds}
+
+<!-- surfex: class orientation -->
 
 `macaw_plug` is a host library: request-level guards that every deployable Macaw-family application used to write for itself, three different ways, implemented once (macaw_compose#34). It holds:
 - **the client's address behind trusted proxies:** `Macaw.Plug.ClientIp`, over the address and CIDR handling of `Macaw.Plug.Ip` ([01](01-client-ip.md));
@@ -11,6 +15,8 @@ It does not hold an authentication throttle. A request rate per key and exponent
 
 ## 2. Dependencies {#plug-dependencies}
 
+<!-- surfex: class orientation -->
+
 - **Runtime:** `plug` and `telemetry` (which `plug` itself depends on). No Phoenix, Ecto or JSON library (macaw_compose#34).
 - **Test only:** `stream_data`, for the property tests.
 - **Elixir** 1.18 or newer; the `:logger` application.
@@ -18,6 +24,8 @@ It does not hold an authentication throttle. A request rate per key and exponent
 A host uses `macaw_plug` alone or beside `macaw_host` and `macaw_auth`; none of the composition libraries (`macaw_layers`, `macaw_data`, `macaw_compose`, `macaw_live`) depends on it ([macaw_compose 00 §4](https://github.com/dcoai/macaw/blob/main/spec/00-overview.md#overview-packaging)). It is released by git tag (v0.1.2).
 
 ## 3. Defaults are closed {#plug-closed}
+
+<!-- surfex: class orientation -->
 
 Every option that grants trust or loosens a policy defaults to granting nothing, and a host widens it only by naming what it widens, so every loosening is visible in the host's code:
 - **trusted proxies default to none** ([01 §3](01-client-ip.md#plug-client-ip-config)): behind an undeclared proxy every client looks like the proxy, which is wrong but never spoofable;
@@ -28,6 +36,8 @@ Every option that grants trust or loosens a policy defaults to granting nothing,
 
 ## 4. Where the plugs go {#plug-pipeline}
 
+<!-- surfex: class orientation -->
+
 `Macaw.Plug.ClientIp` runs first, so everything after it (logging, `Macaw.Plug.RateLimit` keyed by address, `macaw_auth`'s throttle) reads the client's address from `conn.remote_ip`:
 
 ```elixir
@@ -37,3 +47,28 @@ plug Macaw.Plug.SecurityHeaders
 ```
 
 `Macaw.Plug.RateLimit.Table` is started once in the host's supervision tree before any limiter is checked ([02 §5](02-rate-limit.md#plug-rate-table)). `Macaw.Plug.SecurityHeaders` replaces Phoenix's `put_secure_browser_headers`.
+
+## 5. Errors are values {#plug-errors}
+
+A failure is answered as a value, so a caller decides what it means and a host never crashes because an option, a request or a source was wrong (#7, dco-tek/macaw/macaw#243):
+- **every public function that can fail on its input** (an option, a setting, a request, a source's answer) answers `{:ok, value}` or `{:error, faults}`, or `:ok`. A fault is `Macaw.Plug.Fault.t()`, `{path, reason, words}`: where it is (`[:csp, 2]`), an atom to match (`:unknown_option`, `:required`, `:invalid`), and the sentence a person reads. Every fault is answered, not the first;
+- **a function raises only as the `!` twin** of a value-answering function of the same name and arity: each plug's `config!/1` beside its `config/1`, `Macaw.Plug.RateLimit.new!/2`, `Macaw.Plug.SecurityHeaders.policy!/2` and `permissions_policy!/1`. The twin raises `ArgumentError` with the faults' words, one per line (`Macaw.Plug.Fault.message/1`), exactly where the value form answers an error;
+- **a plug's `init/1` answers its `config!/1`:** Plug runs `init/1` where the pipeline is built (at compile time, for a compiled pipeline), so bad options fail there, naming every fault, and never on a request;
+- **nothing raises on input a request or a source controls,** implicit raises included: an `X-Forwarded-For` header of any bytes ([01 §1.1](01-client-ip.md#plug-ip-parse)), a dynamic proxy list answering any term ([01 §3](01-client-ip.md#plug-client-ip-config)), an option `config/1` accepted, which Plug would refuse on a response (a line break in a header, [03 §6](03-security-headers.md#plug-headers-standard));
+- **a callback a host supplies may raise** (`:key`, `:on_limit` and `:now` in `Macaw.Plug.RateLimit`, a dynamic proxy list's function). The plug doesn't catch it: a raise is never caught with `try`/`rescue`.
+
+What still raises, and why it isn't input: `Macaw.Plug.RateLimit.check/3` without the table running ([02 §3](02-rate-limit.md#plug-rate-check)), which is the host's supervision tree; and a function given an argument outside its declared type (a non-binary script body), which is code calling it wrongly.
+
+**The guard:** `ci/raises.exs`, the family's copy, fails CI on any `raise`, `throw` or `exit` in `lib/` that `ci/raises_allowlist.exs` doesn't list with its class and reason, and on an entry that matches no raise. Here every entry is a `!` twin (class `:bang`).
+
+```test:errors-config-values
+property: each plug's config/1, over generated malformed options, answers {:ok, config} or {:error, faults} with every fault a {path, reason, words}, and never raises; config!/1 raises ArgumentError with Fault.message(faults) exactly where config/1 answers {:error, faults}
+```
+
+```test:errors-request-input
+property: ClientIp.call/2 behind a trusted proxy, over generated X-Forwarded-For bytes and dynamic proxy-list answers of any term, never raises and sets remote_ip to an address
+```
+
+```test:errors-value-twins
+RateLimit.new/2, SecurityHeaders.policy/2 and permissions_policy/1 answer {:error, faults} at the right paths where new!/2, policy!/2 and permissions_policy!/1 raise ArgumentError with those faults' words, and answer {:ok, value} where the twin answers value
+```

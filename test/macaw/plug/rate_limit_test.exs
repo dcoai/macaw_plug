@@ -15,15 +15,15 @@ defmodule Macaw.Plug.RateLimitTest do
   end
 
   # Each test uses its own limiter id, so async tests never share keys.
-  defp limiter(opts), do: RateLimit.new(make_ref(), opts)
+  defp limiter(opts), do: RateLimit.new!(make_ref(), opts)
 
   @tag verifies: "plug-rate-gcra"
   test "the interval is period / count in whole µs, at least 1; a refusal costs nothing; an idle key has its burst" do
     assert %RateLimit{interval: 333_333, tolerance: 666_666} =
-             RateLimit.new(:x, rate: {3, :second})
+             RateLimit.new!(:x, rate: {3, :second})
 
     assert %RateLimit{interval: 1, tolerance: 0} =
-             RateLimit.new(:x, rate: {2_000_000, :second}, burst: 1)
+             RateLimit.new!(:x, rate: {2_000_000, :second}, burst: 1)
 
     l = limiter(rate: {1, :second})
 
@@ -91,8 +91,8 @@ defmodule Macaw.Plug.RateLimitTest do
   @tag verifies: "plug-rate-new"
   test "a limiter: named by any term, never sharing a key with another; rate required; burst count by default" do
     id = make_ref()
-    a = RateLimit.new({id, "a"}, rate: {1, :minute})
-    b = RateLimit.new({id, "b"}, rate: {1, :minute})
+    a = RateLimit.new!({id, "a"}, rate: {1, :minute})
+    b = RateLimit.new!({id, "b"}, rate: {1, :minute})
     assert RateLimit.check(a, :k, 0) == :ok
     assert RateLimit.check(b, :k, 0) == :ok
     assert {:error, 60} = RateLimit.check(a, :k, 0)
@@ -101,33 +101,38 @@ defmodule Macaw.Plug.RateLimitTest do
     for _ <- 1..3, do: assert(RateLimit.check(l, :k, 0) == :ok)
     assert {:error, _} = RateLimit.check(l, :k, 0)
 
-    assert_raise KeyError, fn -> RateLimit.new(:x, burst: 5) end
+    assert {:error, [{[:rate], :required, _}]} = RateLimit.new(:x, burst: 5)
+    assert_raise ArgumentError, ~r/^rate: is required/, fn -> RateLimit.new!(:x, burst: 5) end
 
     assert_raise ArgumentError,
                  "rate: {0, :second} is not {count, :second | :minute | :hour}",
-                 fn -> RateLimit.new(:x, rate: {0, :second}) end
+                 fn -> RateLimit.new!(:x, rate: {0, :second}) end
 
     assert_raise ArgumentError, ~r/rate: \{1\.5, :second\}/, fn ->
-      RateLimit.new(:x, rate: {1.5, :second})
+      RateLimit.new!(:x, rate: {1.5, :second})
     end
 
     assert_raise ArgumentError, "burst: 0 is not a positive integer", fn ->
-      RateLimit.new(:x, rate: {5, :second}, burst: 0)
+      RateLimit.new!(:x, rate: {5, :second}, burst: 0)
     end
   end
 
   @tag verifies: "rate-new-raises"
   test "a bad rate or burst raises, naming it" do
+    assert {:error, [{[:rate], :invalid, _}]} = RateLimit.new(:x, rate: {0, :second})
+    assert {:error, [{[:rate], :invalid, _}]} = RateLimit.new(:x, rate: {5, :day})
+    assert {:error, [{[:burst], :invalid, _}]} = RateLimit.new(:x, rate: {5, :second}, burst: 0)
+
     assert_raise ArgumentError, ~r/rate: \{0, :second\}/, fn ->
-      RateLimit.new(:x, rate: {0, :second})
+      RateLimit.new!(:x, rate: {0, :second})
     end
 
     assert_raise ArgumentError, ~r/rate: \{5, :day\}/, fn ->
-      RateLimit.new(:x, rate: {5, :day})
+      RateLimit.new!(:x, rate: {5, :day})
     end
 
     assert_raise ArgumentError, ~r/burst: 0/, fn ->
-      RateLimit.new(:x, rate: {5, :second}, burst: 0)
+      RateLimit.new!(:x, rate: {5, :second}, burst: 0)
     end
   end
 
@@ -224,7 +229,9 @@ defmodule Macaw.Plug.RateLimitTest do
       assert conn.status == 429
       assert conn.resp_body == "retry-after: 60, wait: 60"
 
-      assert_raise KeyError, fn -> RateLimit.init(rate: {1, :minute}) end
+      assert_raise ArgumentError, ~r/^id: is required/, fn ->
+        RateLimit.init(rate: {1, :minute})
+      end
     end
 
     @tag verifies: "rate-clock-per-call"

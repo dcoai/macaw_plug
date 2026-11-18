@@ -46,12 +46,12 @@ defmodule Macaw.Plug.SecurityHeadersTest do
 
   @tag verifies: "plug-headers-policy"
   test "policy/2 renders directives in order, as name and value, joined by \"; \"" do
-    assert SecurityHeaders.policy() == @closed
+    assert SecurityHeaders.policy!() == @closed
 
-    assert SecurityHeaders.policy(worker_src: "'self'", img_src: "x") ==
+    assert SecurityHeaders.policy!(worker_src: "'self'", img_src: "x") ==
              "worker-src 'self'; img-src x"
 
-    assert SecurityHeaders.policy([script_src: "'self'"], ["'sha256-a'"]) ==
+    assert SecurityHeaders.policy!([script_src: "'self'"], ["'sha256-a'"]) ==
              "script-src 'self' 'sha256-a'"
   end
 
@@ -104,6 +104,10 @@ defmodule Macaw.Plug.SecurityHeadersTest do
     assert header(run([hsts: false], & &1, :https), sts) == nil
     assert header(run(headers: %{sts => "max-age=60"}), sts) == nil
     assert header(run(hsts: "max-age=10"), sts) == nil
+
+    # a line break Plug would refuse on every response is refused at config/1
+    assert SecurityHeaders.config(hsts: "max-age=1\r\nx: y") ==
+             {:error, [{[:hsts], :invalid, ~s(hsts: "max-age=1\\r\\nx: y" holds a line break)}]}
   end
 
   @tag verifies: "headers-override-in-place"
@@ -144,6 +148,10 @@ defmodule Macaw.Plug.SecurityHeadersTest do
     assert_raise ArgumentError, ~s(csp: {"img-src", "x"} is not {directive, value}), fn ->
       SecurityHeaders.init(csp: [{"img-src", "x"}])
     end
+
+    assert SecurityHeaders.config(csp: [img_src: "'self'\nx"]) ==
+             {:error,
+              [{[:csp, 0], :invalid, ~s(csp: {:img_src, "'self'\\nx"} holds a line break)}]}
   end
 
   @tag verifies: "headers-override-raises"
@@ -165,6 +173,21 @@ defmodule Macaw.Plug.SecurityHeadersTest do
     conn = run(headers: %{"x-permitted-cross-domain-policies" => "none"})
     assert header(conn, "x-permitted-cross-domain-policies") == "none"
     for name <- @standard, do: assert([_] = get_resp_header(conn, name))
+
+    # what Plug would refuse on every response is a fault of config/1, by name
+    assert SecurityHeaders.config(
+             headers: %{"X-Frame" => "a", "x-a" => 1, "x-b" => "a\nb", "x-c" => nil}
+           ) ==
+             {:error,
+              [
+                {[:headers, "X-Frame"], :invalid,
+                 ~s(headers: "X-Frame" is not a lower-case name)},
+                {[:headers, "x-a"], :invalid,
+                 ~s(headers: {"x-a", 1} is not {name, value or nil})},
+                {[:headers, "x-b"], :invalid, ~s(headers: {"x-b", "a\\nb"} holds a line break)}
+              ]}
+
+    assert {:error, [{[:headers], :invalid, _}]} = SecurityHeaders.config(headers: [x: 1])
   end
 
   @tag verifies: "plug-headers-call"
@@ -308,9 +331,12 @@ defmodule Macaw.Plug.SecurityHeadersTest do
              ) ==
                "base-uri 'self'; frame-ancestors 'self'; default-src 'self'; script-src 'self' #{hash}"
 
-      assert SecurityHeaders.policy([object_src: "'none'", default_src: "'none'", img_src: "x"], [
-               hash
-             ]) ==
+      assert SecurityHeaders.policy!(
+               [object_src: "'none'", default_src: "'none'", img_src: "x"],
+               [
+                 hash
+               ]
+             ) ==
                "object-src 'none'; default-src 'none'; script-src 'none' #{hash}; img-src x"
     end
 
@@ -355,7 +381,7 @@ defmodule Macaw.Plug.SecurityHeadersTest do
       conn = run([csp_mode: :report_only], &SecurityHeaders.put_script_hash(&1, "a()"))
 
       assert header(conn, "content-security-policy-report-only") ==
-               SecurityHeaders.policy(SecurityHeaders.init([]).directives, [
+               SecurityHeaders.policy!(SecurityHeaders.init([]).directives, [
                  SecurityHeaders.hash("a()")
                ])
 
@@ -396,7 +422,7 @@ defmodule Macaw.Plug.SecurityHeadersTest do
 
     @tag verifies: "headers-permissions-allowlists"
     test "allowlists: none, self, all, and a list of self and origins" do
-      assert SecurityHeaders.permissions_policy(
+      assert SecurityHeaders.permissions_policy!(
                camera: [:self, "https://meet.example"],
                microphone: :all,
                usb: :none,
@@ -406,7 +432,7 @@ defmodule Macaw.Plug.SecurityHeadersTest do
                ~s(camera=\(self "https://meet.example"\), microphone=*, usb=\(\), ) <>
                  ~s(midi=\("http://localhost:4000"\), payment=\(\))
 
-      assert SecurityHeaders.permissions_policy() == header(run(), "permissions-policy")
+      assert SecurityHeaders.permissions_policy!() == header(run(), "permissions-policy")
 
       none =
         for feature <- [:camera, :microphone, :geolocation, :payment, :usb], do: {feature, nil}
@@ -438,7 +464,7 @@ defmodule Macaw.Plug.SecurityHeadersTest do
         end
 
         assert_raise ArgumentError, ~r/is not an http\(s\) origin/, fn ->
-          SecurityHeaders.permissions_policy(camera: [origin])
+          SecurityHeaders.permissions_policy!(camera: [origin])
         end
       end
     end

@@ -41,7 +41,7 @@ defmodule Macaw.Plug.ClientIpTest do
     property "parse/1 never raises on a string: it gives a normalized address or nil" do
       address_like = string(Enum.concat([?0..?9, ?a..?f, [?., ?:, ?\s, ?/]]), max_length: 24)
 
-      check all(text <- one_of([string(:printable), address_like])) do
+      check all(text <- one_of([string(:printable), address_like, binary()])) do
         ip = Ip.parse(text)
         assert ip == nil or (:inet.is_ip_address(ip) and Ip.normalize(ip) == ip)
       end
@@ -307,6 +307,11 @@ defmodule Macaw.Plug.ClientIpTest do
   describe "configuration" do
     @tag verifies: "client-ip-init-raises"
     test "a malformed entry raises at init, naming it" do
+      assert {:error, [{[:trusted_proxies, 0], :invalid, words}]} =
+               ClientIp.config(trusted_proxies: ["10.0.0.0/40"])
+
+      assert words =~ ~r/"10.0.0.0\/40" has a prefix outside/
+
       assert_raise ArgumentError, ~r/"10.0.0.0\/40" has a prefix outside/, fn ->
         ClientIp.init(trusted_proxies: ["10.0.0.0/40"])
       end
@@ -330,6 +335,21 @@ defmodule Macaw.Plug.ClientIpTest do
       assert_raise ArgumentError, "trusted_proxies: 42 is not an address or a CIDR", fn ->
         ClientIp.init(trusted_proxies: [42])
       end
+
+      # a tuple is taken as it is only when it is an address and a prefix of its family
+      assert ClientIp.config(trusted_proxies: [{{10, 0, 0, 0}, 33}, {{1, 2, 3}, 8}, {:x, 1}]) ==
+               {:error,
+                [
+                  {[:trusted_proxies, 0], :invalid,
+                   "trusted_proxies: {{10, 0, 0, 0}, 33} is not an address or a CIDR"},
+                  {[:trusted_proxies, 1], :invalid,
+                   "trusted_proxies: {{1, 2, 3}, 8} is not an address or a CIDR"},
+                  {[:trusted_proxies, 2], :invalid,
+                   "trusted_proxies: {:x, 1} is not an address or a CIDR"}
+                ]}
+
+      assert {:error, [{[:trusted_proxies], :invalid, _}]} =
+               ClientIp.config(trusted_proxies: "10.0.0.0/8")
 
       ref =
         :telemetry_test.attach_event_handlers(self(), [

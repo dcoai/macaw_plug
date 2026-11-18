@@ -15,7 +15,7 @@ defmodule Macaw.Plug.RateLimit.TableTest do
   @before_any -Bitwise.bsl(1, 62)
   @after_any Bitwise.bsl(1, 62)
 
-  defp limiter(opts), do: RateLimit.new(make_ref(), opts)
+  defp limiter(opts), do: RateLimit.new!(make_ref(), opts)
 
   @tag verifies: "plug-rate-check"
   test "check needs the table running; without it, it raises" do

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Breaking: errors are values** (spec/00 §5, #7). A public function that can fail on its input answers `{:ok, value}` or `{:error, faults}`, every fault a `Macaw.Plug.Fault` `{path, reason, words}`, and raises only as its `!` twin:
+  - `Macaw.Plug.RateLimit.new/2` answers `{:ok, limiter}` or `{:error, faults}`; `new!/2` is the old raising form (a missing `rate:` is now an `ArgumentError`, not a `KeyError`);
+  - `Macaw.Plug.SecurityHeaders.policy/2` and `permissions_policy/1` answer `{:ok, string}` or `{:error, faults}`; `policy!/2` and `permissions_policy!/1` answer the string;
+  - each plug has `config/1`, its options as a value, and `config!/1`, which `init/1` answers: bad options still fail where the pipeline is built, now naming every fault (a missing `:id` is an `ArgumentError`, not a `KeyError`);
+  - options that used to fail on every response now fail at `config/1`: a `RateLimit` `:key`, `:on_limit` or `:now` of the wrong shape, a `SecurityHeaders` header name not lower-case, a value that is not a string, or a line break in a header, directive or `hsts:`;
+  - nothing raises on what a request or a source controls: an `X-Forwarded-For` of any bytes (it raised on one that isn't UTF-8 behind a trusted proxy), a dynamic proxy list answering a non-list or a malformed `{address, prefix}` (dropped and reported, as a malformed string was).
+- CI runs the family's raise guard (`ci/raises.exs`): a `raise`, `throw` or `exit` in `lib/` outside `ci/raises_allowlist.exs`, whose every entry is a `!` twin, fails the pipeline (#7, macaw#243).
 - `Macaw.Plug.RateLimit.Table` takes `:clock` and `:notify`: its sweeps run at the clock given, and each is announced to the pid given as `{Macaw.Plug.RateLimit.Table, :swept, count}`. `sweep/0` now sweeps at the table's clock, through the table process. The table's tests wait on the announcement instead of polling, and read no system clock (#10).
 - `Macaw.Plug.SecurityHeaders` builds its policy and headers once, at `init/1`: a response writes the binary `init/1` rendered (with its script hashes joined in where they go) and merges a constant header list, byte for byte what it wrote before, at about half the reductions per response (#15).
 - **Behavior change:** `Macaw.Plug.RateLimit`'s default `:client_ip` key counts an IPv6 client by its /64 prefix, so every address in one /64 shares one bucket and the table holds a row per /64 seen; an IPv4 client, or an IPv4-mapped IPv6 one as its IPv4, is counted by its address as before (#16).

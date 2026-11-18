@@ -10,7 +10,7 @@ Behind a reverse proxy, the socket's peer is the proxy, and the client's address
 
 ### 1.1 Parsing an address {#plug-ip-parse}
 
-- `Macaw.Plug.Ip.parse/1` trims the text, parses it strictly (`:inet.parse_strict_address/1`: no shortened IPv4 forms such as `"10.1"`), and returns the address normalized (§1.3), or `nil` for anything else. It never raises on a string.
+- `Macaw.Plug.Ip.parse/1` trims the text, parses it strictly (`:inet.parse_strict_address/1`: no shortened IPv4 forms such as `"10.1"`), and returns the address normalized (§1.3), or `nil` for anything else. It never raises on a binary, whatever its bytes: a header can carry any byte, and one outside ASCII is never an address (#7).
 
 ```test:ip-parse
 "203.0.113.9" gives {203, 0, 113, 9}; " 2001:db8::42 " gives the IPv6 tuple; "::ffff:203.0.113.5" gives {203, 0, 113, 5}; "not-an-ip", "10.1" and "" give nil
@@ -106,10 +106,10 @@ two x-forwarded-for headers, "198.51.100.7" then "203.0.113.9", behind a trusted
 
 ## 3. Trusted proxies {#plug-client-ip-config}
 
-`Macaw.Plug.ClientIp.init/1` takes `:trusted_proxies`:
+`Macaw.Plug.ClientIp.config/1` takes `:trusted_proxies` and answers `{:ok, config}`, or `{:error, faults}` naming every entry it can't parse ([00 §5](00-overview.md#plug-errors)); `Macaw.Plug.ClientIp.config!/1` answers the config or raises `ArgumentError` with the faults' words, one per line, and `init/1` answers `config!/1`, so a malformed list fails where the pipeline is built. `:trusted_proxies` is:
 - **absent, it is `[]`: none trusted.** Every client is then its peer: behind a reverse proxy every visitor looks like the proxy, wrong but never spoofable (macaw_compose#34, owner decision);
-- **a static list** of CIDR strings or single addresses (§1.2), or `{address, prefix}` tuples taken as they are. It is parsed once, at `init/1`. A malformed string raises `ArgumentError` at `init/1`, `"trusted_proxies: "` followed by `Macaw.Plug.Ip.parse_cidr/1`'s message naming it; an entry of any other shape raises `"trusted_proxies: <entry> is not an address or a CIDR"`;
-- **`{module, function, args}`** (all three of the right types) returning such a list, called on **every request**, for a list that changes at runtime. Its result is parsed on every request. **A malformed entry is dropped and reported, never raised** (macaw_compose#69): the event `[:macaw_plug, :client_ip, :bad_proxy_entry]` is emitted with `%{count: 1}` and `%{entry: entry, reason: reason}`, the default logger (§5.1) logs it, and the request is resolved against the remaining entries. A proxy list that can't be read must never take the site down, and an entry that can't be parsed can't be trusted.
+- **a static list** of CIDR strings or single addresses (§1.2), or `{address, prefix}` tuples, taken as they are when the address is an address tuple and the prefix within its family's (0..32, 0..128). It is parsed once, by `config/1`. A malformed string is a fault at its index, `{[:trusted_proxies, i], :invalid, words}`, its words `"trusted_proxies: "` followed by `Macaw.Plug.Ip.parse_cidr/1`'s message naming it; an entry of any other shape, `"trusted_proxies: <entry> is not an address or a CIDR"`. Anything but a list or `{module, function, args}` is a fault at `[:trusted_proxies]`;
+- **`{module, function, args}`** (all three of the right types) returning such a list, called on **every request**, for a list that changes at runtime. Its result is parsed on every request. **A malformed entry is dropped and reported, never raised** (macaw_compose#69), and so is an answer that isn't a list, as one bad entry that trusts nothing (#7): the event `[:macaw_plug, :client_ip, :bad_proxy_entry]` is emitted with `%{count: 1}` and `%{entry: entry, reason: reason}`, the default logger (§5.1) logs it, and the request is resolved against the remaining entries. A proxy list that can't be read must never take the site down, and an entry that can't be parsed can't be trusted.
 
 ```test:client-ip-dynamic-bad-entry
 a dynamic list returning ["10.0.0.0/8", "not-a-cidr"] still resolves a request from 10.0.0.5 forwarding for 203.0.113.9 to 203.0.113.9, and emits bad_proxy_entry with entry "not-a-cidr"
@@ -120,7 +120,7 @@ init([]) trusts nothing: a request from 10.0.0.5 forwarding for 203.0.113.9 reso
 ```
 
 ```test:client-ip-init-raises
-init/1 with "10.0.0.0/40" raises ArgumentError matching `"10.0.0.0/40" has a prefix outside`; with "proxy.local", matching `"proxy.local" is not an address`
+config/1 with "10.0.0.0/40" answers {:error, [{[:trusted_proxies, 0], :invalid, _}]}, and init/1 raises ArgumentError matching `"10.0.0.0/40" has a prefix outside`; with "proxy.local", matching `"proxy.local" is not an address`
 ```
 
 ```test:client-ip-dynamic

@@ -69,6 +69,8 @@ defmodule Macaw.Plug.SecurityHeaders do
 
   import Plug.Conn
 
+  alias Macaw.Plug.Fault
+
   @options [:preset, :csp, :csp_mode, :permissions, :headers, :hsts]
 
   @directives [
@@ -121,64 +123,163 @@ defmodule Macaw.Plug.SecurityHeaders do
   @feature ~r/\A[a-z][a-z0-9_]*\z/
   @origin ~r"\Ahttps?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?\z"
 
-  @impl true
-  def init(opts) do
-    Enum.each(opts, fn
-      {k, _} when k in @options ->
-        :ok
+  @typedoc "What `init/1` answers and `call/2` takes: everything a response writes, built once."
+  @type config :: %{
+          csp_header: String.t() | nil,
+          directives: keyword(String.t()),
+          policy: String.t(),
+          splice: {String.t(), String.t()} | nil,
+          https: {[String.t()], [{String.t(), String.t()}]},
+          http: {[String.t()], [{String.t(), String.t()}]}
+        }
 
-      other ->
-        raise ArgumentError,
-              "#{inspect(other)} is not an option; the options are #{inspect(@options)}"
-    end)
-
+  @doc """
+  The plug's config from its options (§ Options): `{:ok, config}`, or
+  `{:error, faults}` naming every option that is wrong (`Macaw.Plug.Fault`):
+  an unknown option, a preset or mode it doesn't have, a directive, feature
+  or header it can't write.
+  """
+  @spec config(keyword()) :: {:ok, config()} | {:error, [Fault.t()]}
+  def config(opts) when is_list(opts) do
     preset = Keyword.get(opts, :preset, :strict)
-
-    base =
-      Map.get(@presets, preset) ||
-        raise ArgumentError, "preset: #{inspect(preset)} is not :strict or :compatible"
-
     csp_mode = Keyword.get(opts, :csp_mode, :enforce)
-
-    Map.has_key?(@csp_headers, csp_mode) ||
-      raise ArgumentError,
-            "csp_mode: #{inspect(csp_mode)} is not :enforce, :report_only or :off"
-
     csp = Keyword.get(opts, :csp, [])
-
-    Enum.each(csp, fn
-      {k, v} when is_atom(k) and is_binary(v) -> :ok
-      other -> raise ArgumentError, "csp: #{inspect(other)} is not {directive, value}"
-    end)
-
     permissions = Keyword.get(opts, :permissions, [])
-    Enum.each(permissions, &check_permission/1)
+    headers = Keyword.get(opts, :headers, %{})
+    hsts = Keyword.get(opts, :hsts, @hsts)
 
+    faults =
+      unknown_options(opts) ++
+        preset_faults(preset) ++
+        mode_faults(csp_mode) ++
+        csp_faults(csp) ++
+        entry_faults(permissions, :permissions, &permission_fault(&1, :allow_nil)) ++
+        header_faults(headers) ++ hsts_faults(hsts)
+
+    case faults do
+      [] -> {:ok, build(Map.fetch!(@presets, preset), csp_mode, csp, permissions, headers, hsts)}
+      faults -> {:error, faults}
+    end
+  end
+
+  def config(opts),
+    do: {:error, [{[], :invalid, "options: #{inspect(opts)} is not a keyword list"}]}
+
+  @doc """
+  `config/1`, or an `ArgumentError` with every fault's words: what `init/1`
+  answers, so a pipeline with bad options fails where it is built.
+  """
+  @spec config!(keyword()) :: config()
+  def config!(opts) do
+    case config(opts) do
+      {:ok, config} -> config
+      {:error, faults} -> raise ArgumentError, Fault.message(faults)
+    end
+  end
+
+  @impl true
+  def init(opts), do: config!(opts)
+
+  # Everything a response writes is built here, once (#15): the policy as a binary, cut
+  # where a response's script hashes go, and per scheme the headers to delete and the
+  # constant list to merge. The options are checked: nothing here can fail.
+  defp build(base, csp_mode, csp, permissions, headers, hsts) do
     rendered =
       case merge_in_place(base.permissions, permissions) do
         [] -> nil
-        entries -> permissions_policy(entries)
+        entries -> render_permissions(entries)
       end
 
     directives = merge_in_place(base.directives, csp)
+    headers = base.headers |> Map.put("permissions-policy", rendered) |> Map.merge(headers)
 
-    headers =
-      base.headers
-      |> Map.put("permissions-policy", rendered)
-      |> Map.merge(Keyword.get(opts, :headers, %{}))
-
-    # Everything a response writes is built here, once (#15): the policy as a binary, cut
-    # where a response's script hashes go, and per scheme the headers to delete and the
-    # constant list to merge.
     %{
       csp_header: Map.fetch!(@csp_headers, csp_mode),
       directives: directives,
       policy: render(directives),
       splice: splice(directives),
-      https: writes(https_headers(headers, Keyword.get(opts, :hsts, @hsts))),
+      https: writes(https_headers(headers, hsts)),
       http: writes(Map.put(headers, "strict-transport-security", nil))
     }
   end
+
+  defp unknown_options(opts) do
+    for {entry, i} <- Enum.with_index(opts), not option?(entry) do
+      {[i], :unknown_option,
+       "#{inspect(entry)} is not an option; the options are #{inspect(@options)}"}
+    end
+  end
+
+  defp option?({k, _}), do: k in @options
+  defp option?(_entry), do: false
+
+  defp preset_faults(preset) when is_map_key(@presets, preset), do: []
+
+  defp preset_faults(preset),
+    do: [{[:preset], :invalid, "preset: #{inspect(preset)} is not :strict or :compatible"}]
+
+  defp mode_faults(mode) when is_map_key(@csp_headers, mode), do: []
+
+  defp mode_faults(mode),
+    do: [
+      {[:csp_mode], :invalid, "csp_mode: #{inspect(mode)} is not :enforce, :report_only or :off"}
+    ]
+
+  defp csp_faults(csp), do: entry_faults(csp, :csp, &directive_fault(&1, "csp"))
+
+  # A list's entries, each checked, a fault at its index; anything else is one fault.
+  defp entry_faults(list, key, check) when is_list(list) do
+    for {entry, i} <- Enum.with_index(list),
+        words = check.(entry),
+        do: {[key, i], :invalid, words}
+  end
+
+  defp entry_faults(other, key, _check),
+    do: [{[key], :invalid, "#{key}: #{inspect(other)} is not a list"}]
+
+  # A value can't hold a line break: Plug refuses one in a header when the response is
+  # sent, so it is refused here, where the option is written.
+  defp directive_fault({k, v} = entry, label) when is_atom(k) and is_binary(v) do
+    if line_break?(v), do: "#{label}: #{inspect(entry)} holds a line break"
+  end
+
+  defp directive_fault(entry, label), do: "#{label}: #{inspect(entry)} is not {directive, value}"
+
+  defp header_faults(headers) when is_map(headers) and not is_struct(headers) do
+    for {name, value} = entry <- headers, words = header_fault(name, value, entry) do
+      {[:headers, name], :invalid, words}
+    end
+  end
+
+  defp header_faults(other),
+    do: [{[:headers], :invalid, "headers: #{inspect(other)} is not a map of header names"}]
+
+  defp header_fault(name, value, entry)
+       when is_binary(name) and (is_binary(value) or is_nil(value)) do
+    cond do
+      name != String.downcase(name) ->
+        "headers: #{inspect(name)} is not a lower-case name"
+
+      line_break?(name) or (is_binary(value) and line_break?(value)) ->
+        "headers: #{inspect(entry)} holds a line break"
+
+      true ->
+        nil
+    end
+  end
+
+  defp header_fault(_name, _value, entry),
+    do: "headers: #{inspect(entry)} is not {name, value or nil}"
+
+  defp hsts_faults(hsts) when is_binary(hsts) do
+    if line_break?(hsts),
+      do: [{[:hsts], :invalid, "hsts: #{inspect(hsts)} holds a line break"}],
+      else: []
+  end
+
+  defp hsts_faults(_off), do: []
+
+  defp line_break?(text), do: String.contains?(text, ["\r", "\n"])
 
   @impl true
   def call(conn, config) do
@@ -211,64 +312,121 @@ defmodule Macaw.Plug.SecurityHeaders do
 
   @doc """
   The policy string for directives (the defaults, or as `init/1` merged
-  them) and script hashes, which are added to `script-src`.
+  them) and script hashes, which are added to `script-src`: `{:ok, policy}`,
+  or `{:error, faults}` for a directive that is not `{atom, string}` or a hash
+  that is not a string.
   """
-  @spec policy(keyword(String.t()), [String.t()]) :: String.t()
-  def policy(directives \\ @directives, hashes \\ [])
+  @spec policy(keyword(String.t()), [String.t()]) :: {:ok, String.t()} | {:error, [Fault.t()]}
+  def policy(directives \\ @directives, hashes \\ []) do
+    faults =
+      entry_faults(directives, :directives, &directive_fault(&1, "directives")) ++
+        entry_faults(hashes, :hashes, &hash_fault/1)
 
-  def policy(directives, []), do: render(directives)
+    case faults do
+      [] -> {:ok, with_hashes(render(directives), splice(directives), hashes)}
+      faults -> {:error, faults}
+    end
+  end
 
-  def policy(directives, hashes), do: with_hashes(render(directives), splice(directives), hashes)
+  @doc "`policy/2`, or an `ArgumentError` with every fault's words."
+  @spec policy!(keyword(String.t()), [String.t()]) :: String.t()
+  def policy!(directives \\ @directives, hashes \\ []) do
+    case policy(directives, hashes) do
+      {:ok, policy} -> policy
+      {:error, faults} -> raise ArgumentError, Fault.message(faults)
+    end
+  end
+
+  defp hash_fault(hash) when is_binary(hash),
+    do: if(line_break?(hash), do: "hashes: #{inspect(hash)} holds a line break")
+
+  defp hash_fault(hash), do: "hashes: #{inspect(hash)} is not a string"
 
   @doc """
   The Permissions-Policy string for features and their allowlists (the
   defaults, or as `init/1` merged them):
 
       iex> Macaw.Plug.SecurityHeaders.permissions_policy(geolocation: :self, camera: :all)
-      "geolocation=(self), camera=*"
+      {:ok, "geolocation=(self), camera=*"}
 
-  An entry that is not `{feature, allowlist}` raises `ArgumentError`.
+  An entry that is not `{feature, allowlist}`, or an origin that is not
+  http(s), is a fault: `{:error, faults}`, each by its index.
   """
-  @spec permissions_policy(keyword()) :: String.t()
+  @spec permissions_policy(keyword()) :: {:ok, String.t()} | {:error, [Fault.t()]}
   def permissions_policy(entries \\ @permissions) do
-    Enum.map_join(entries, ", ", fn entry ->
-      check_permission(entry)
-      {feature, allowlist} = entry
-      "#{name(feature)}=#{allowlist(allowlist, entry)}"
+    case entry_faults(entries, :permissions, &permission_fault(&1, :no_nil)) do
+      [] -> {:ok, render_permissions(entries)}
+      faults -> {:error, faults}
+    end
+  end
+
+  @doc "`permissions_policy/1`, or an `ArgumentError` with every fault's words."
+  @spec permissions_policy!(keyword()) :: String.t()
+  def permissions_policy!(entries \\ @permissions) do
+    case permissions_policy(entries) do
+      {:ok, policy} -> policy
+      {:error, faults} -> raise ArgumentError, Fault.message(faults)
+    end
+  end
+
+  # The words of what is wrong with an entry, or nil. `nil` removes a feature in
+  # `permissions:` (`:allow_nil`); a rendered policy has no allowlist for it (`:no_nil`).
+  defp permission_fault({feature, allowlist} = entry, nils) when is_atom(feature) do
+    cond do
+      not Regex.match?(@feature, Atom.to_string(feature)) -> not_permission(entry)
+      allowlist == nil and nils == :allow_nil -> nil
+      true -> allowlist_fault(allowlist(allowlist), entry)
+    end
+  end
+
+  defp permission_fault(entry, _nils), do: not_permission(entry)
+
+  defp allowlist_fault({:ok, _text}, _entry), do: nil
+  defp allowlist_fault({:error, :shape}, entry), do: not_permission(entry)
+
+  defp allowlist_fault({:error, {:origin, origin}}, entry),
+    do: "permissions: #{inspect(entry)}: #{inspect(origin)} is not an http(s) origin"
+
+  defp not_permission(entry), do: "permissions: #{inspect(entry)} is not {feature, allowlist}"
+
+  # Checked entries only: each allowlist renders.
+  defp render_permissions(entries) do
+    Enum.map_join(entries, ", ", fn {feature, allowlist} ->
+      {:ok, text} = allowlist(allowlist)
+      "#{name(feature)}=#{text}"
     end)
   end
 
-  defp check_permission({feature, allowlist} = entry) when is_atom(feature) do
-    Regex.match?(@feature, Atom.to_string(feature)) || permission_error(entry)
-    allowlist == nil || allowlist(allowlist, entry)
-    :ok
+  defp allowlist(:none), do: {:ok, "()"}
+  defp allowlist(:self), do: {:ok, "(self)"}
+  defp allowlist(:all), do: {:ok, "*"}
+
+  # The first source that is wrong is the fault, in the order written.
+  defp allowlist(sources) when is_list(sources) do
+    sources
+    |> Enum.reduce_while([], fn source, texts ->
+      case source(source) do
+        {:ok, text} -> {:cont, [text | texts]}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      texts when is_list(texts) -> {:ok, "(" <> Enum.join(Enum.reverse(texts), " ") <> ")"}
+      error -> error
+    end
   end
 
-  defp check_permission(entry), do: permission_error(entry)
+  defp allowlist(_allowlist), do: {:error, :shape}
 
-  defp allowlist(:none, _entry), do: "()"
-  defp allowlist(:self, _entry), do: "(self)"
-  defp allowlist(:all, _entry), do: "*"
+  defp source(:self), do: {:ok, "self"}
 
-  defp allowlist(sources, entry) when is_list(sources),
-    do: "(" <> Enum.map_join(sources, " ", &source(&1, entry)) <> ")"
-
-  defp allowlist(_allowlist, entry), do: permission_error(entry)
-
-  defp source(:self, _entry), do: "self"
-
-  defp source(origin, entry) when is_binary(origin) do
-    Regex.match?(@origin, origin) ||
-      raise ArgumentError,
-            "permissions: #{inspect(entry)}: #{inspect(origin)} is not an http(s) origin"
-
-    ~s("#{origin}")
+  defp source(origin) when is_binary(origin) do
+    if Regex.match?(@origin, origin),
+      do: {:ok, ~s("#{origin}")},
+      else: {:error, {:origin, origin}}
   end
 
-  defp source(_source, entry), do: permission_error(entry)
-
-  defp permission_error(entry),
-    do: raise(ArgumentError, "permissions: #{inspect(entry)} is not {feature, allowlist}")
+  defp source(_source), do: {:error, :shape}
 
   defp name(key), do: key |> Atom.to_string() |> String.replace("_", "-")
 

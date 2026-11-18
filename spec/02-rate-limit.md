@@ -38,14 +38,16 @@ The TAT is advanced with compare-and-swap, never read-then-write: the new TAT re
 
 ## 2. A limiter {#plug-rate-new}
 
-`Macaw.Plug.RateLimit.new/2` makes a limiter, `%Macaw.Plug.RateLimit{id, interval, tolerance}`:
+`Macaw.Plug.RateLimit.new/2` makes a limiter, `{:ok, %Macaw.Plug.RateLimit{id, interval, tolerance}}`:
 - `id`, any term, names it. Limiters share one table, each key stored as `{id, key}`, so two limiters never share a key;
 - **`rate: {count, period}` is required:** `count` a positive integer, `period` `:second`, `:minute` or `:hour`;
 - `burst:` is a positive integer, `count` by default;
-- a rate it can't honor raises `ArgumentError` naming it: `"rate: {0, :second} is not {count, :second | :minute | :hour}"`, `"burst: 0 is not a positive integer"`.
+- an option it can't honor is a fault ([00 §5](00-overview.md#plug-errors)), and it answers `{:error, faults}`, every one: a missing rate `{[:rate], :required, "rate: is required, {count, :second | :minute | :hour}"}`, a wrong one `{[:rate], :invalid, "rate: {0, :second} is not {count, :second | :minute | :hour}"}`, a wrong burst `{[:burst], :invalid, "burst: 0 is not a positive integer"}`, options that aren't a list `{[], :invalid, _}`.
+
+`Macaw.Plug.RateLimit.new!/2` answers the limiter, or raises `ArgumentError` with the faults' words, one per line, for a limiter written in a host's code.
 
 ```test:rate-new-raises
-new/2 raises ArgumentError matching `rate: {0, :second}` for a zero count, `rate: {5, :day}` for an unknown period, and `burst: 0` for a zero burst
+new/2 answers {:error, faults} and new!/2 raises ArgumentError matching `rate: {0, :second}` for a zero count, `rate: {5, :day}` for an unknown period, and `burst: 0` for a zero burst
 ```
 
 ## 3. Checking {#plug-rate-check}
@@ -62,7 +64,7 @@ rate {1, :minute}: allowed at 0; refused at 0 with {:error, 60}; refused 1 µs b
 
 ## 4. The plug {#plug-rate-plug}
 
-`Macaw.Plug.RateLimit.init/1` takes `:id` (required), `:rate` and `:burst` (as `new/2`, raising as it does), and:
+`Macaw.Plug.RateLimit.config/1` takes `:id` (required), `:rate` and `:burst` (as `new/2`), and the three below, and answers `{:ok, config}`, or `{:error, faults}` naming every option that is wrong: a missing `:id`, a rate or burst `new/2` refuses, a `:key`, `:on_limit` or `:now` of none of the shapes below. `Macaw.Plug.RateLimit.config!/1` answers the config or raises `ArgumentError` with the faults' words, and `init/1` answers `config!/1`, so bad options fail where the pipeline is built. The options:
 - **`:key`**, what requests are counted by: `:client_ip` (the default) counts by `conn.remote_ip`, the client's address once `Macaw.Plug.ClientIp` has run ([01 §4](01-client-ip.md#plug-client-ip-call)), an IPv6 address by its /64 (§4.2); `{module, function}` counts by `module.function(conn)`, any term (a token, a user, a route);
 - **`:on_limit`**, `{module, function}` answering a refused request instead of the default;
 - **`:now`**, the clock: `:monotonic` (the default) or a zero-arity function returning monotonic microseconds, for a test.

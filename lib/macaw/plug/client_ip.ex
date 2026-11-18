@@ -31,18 +31,53 @@ defmodule Macaw.Plug.ClientIp do
 
   require Logger
 
-  alias Macaw.Plug.Ip
+  alias Macaw.Plug.{Fault, Ip}
 
   @event [:macaw_plug, :client_ip, :untrusted_forward]
   @bad_entry [:macaw_plug, :client_ip, :bad_proxy_entry]
 
-  @impl true
-  def init(opts) do
+  @typedoc "What `init/1` answers and `call/2` takes."
+  @type config :: {:static, [Ip.cidr()]} | {:dynamic, {module(), atom(), list()}}
+
+  @doc """
+  The plug's config from its options: `{:ok, config}`, or `{:error, faults}`
+  naming every `:trusted_proxies` entry it can't parse (`Macaw.Plug.Fault`).
+  """
+  @spec config(keyword()) :: {:ok, config()} | {:error, [Fault.t()]}
+  def config(opts) when is_list(opts) do
     case Keyword.get(opts, :trusted_proxies, []) do
-      {m, f, a} when is_atom(m) and is_atom(f) and is_list(a) -> {:dynamic, {m, f, a}}
-      list when is_list(list) -> {:static, cidrs!(list)}
+      {m, f, a} when is_atom(m) and is_atom(f) and is_list(a) ->
+        {:ok, {:dynamic, {m, f, a}}}
+
+      list when is_list(list) ->
+        static(list)
+
+      other ->
+        {:error,
+         [
+           {[:trusted_proxies], :invalid,
+            "trusted_proxies: #{inspect(other)} is not a list or {module, function, args}"}
+         ]}
     end
   end
+
+  def config(opts),
+    do: {:error, [{[], :invalid, "options: #{inspect(opts)} is not a keyword list"}]}
+
+  @doc """
+  `config/1`, or an `ArgumentError` with every fault's words: what `init/1`
+  answers, so a pipeline with a malformed proxy list fails where it is built.
+  """
+  @spec config!(keyword()) :: config()
+  def config!(opts) do
+    case config(opts) do
+      {:ok, config} -> config
+      {:error, faults} -> raise ArgumentError, Fault.message(faults)
+    end
+  end
+
+  @impl true
+  def init(opts), do: config!(opts)
 
   @impl true
   def call(conn, {:static, trusted}), do: put_client(conn, trusted)
@@ -145,7 +180,8 @@ defmodule Macaw.Plug.ClientIp do
   # It is dropped and reported, and the request is served without it: a
   # proxy list that can't be read must never take the site down, and an
   # entry that can't be parsed can't be trusted (#69).
-  defp dynamic_cidrs(list) do
+  # An answer that isn't a list is one bad entry: nothing in it is trusted.
+  defp dynamic_cidrs(list) when is_list(list) do
     Enum.flat_map(list, fn entry ->
       case parse_entry(entry) do
         {:ok, cidr} ->
@@ -158,23 +194,32 @@ defmodule Macaw.Plug.ClientIp do
     end)
   end
 
-  defp parse_entry({ip, prefix} = cidr) when is_tuple(ip) and is_integer(prefix), do: {:ok, cidr}
+  defp dynamic_cidrs(other) do
+    reason = "#{inspect(other)} is not a list"
+    :telemetry.execute(@bad_entry, %{count: 1}, %{entry: other, reason: reason})
+    []
+  end
+
+  # A `{address, prefix}` tuple is taken as it is only when it is one: an address tuple
+  # and a prefix its family has, so a malformed one never reaches the membership test.
+  defp parse_entry({ip, prefix} = cidr) when is_tuple(ip) and is_integer(prefix) do
+    if :inet.is_ip_address(ip) and prefix in 0..if(tuple_size(ip) == 4, do: 32, else: 128),
+      do: {:ok, cidr},
+      else: {:error, "#{inspect(cidr)} is not an address or a CIDR"}
+  end
+
   defp parse_entry(text) when is_binary(text), do: Ip.parse_cidr(text)
   defp parse_entry(other), do: {:error, "#{inspect(other)} is not an address or a CIDR"}
 
-  defp cidrs!(list) do
-    Enum.map(list, fn
-      {ip, prefix} = cidr when is_tuple(ip) and is_integer(prefix) ->
-        cidr
+  defp static(list) do
+    parsed = Enum.with_index(list, fn entry, i -> {i, parse_entry(entry)} end)
 
-      text when is_binary(text) ->
-        case Ip.parse_cidr(text) do
-          {:ok, cidr} -> cidr
-          {:error, reason} -> raise ArgumentError, "trusted_proxies: #{reason}"
-        end
-
-      other ->
-        raise ArgumentError, "trusted_proxies: #{inspect(other)} is not an address or a CIDR"
-    end)
+    case for(
+           {i, {:error, reason}} <- parsed,
+           do: {[:trusted_proxies, i], :invalid, "trusted_proxies: #{reason}"}
+         ) do
+      [] -> {:ok, {:static, for({_i, {:ok, cidr}} <- parsed, do: cidr)}}
+      faults -> {:error, faults}
+    end
   end
 end

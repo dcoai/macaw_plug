@@ -79,6 +79,15 @@ rules:
     - elixir ci/rules.exs --self-test
     - elixir ci/rules.exs
 
+# Errors are values (spec/00 §5, #7): no raise, throw or exit in lib/ outside the
+# reasoned allowlist ci/raises_allowlist.exs (ci/raises.exs, the family's copy,
+# dco-tek/macaw/macaw#243).
+raises:
+  image: $ELIXIR_IMAGE
+  stage: check
+  script:
+    - elixir ci/raises.exs
+
 spec-links:
   image: $ELIXIR_IMAGE
   stage: check

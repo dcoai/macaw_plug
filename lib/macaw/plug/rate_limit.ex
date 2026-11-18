@@ -34,7 +34,7 @@ defmodule Macaw.Plug.RateLimit do
   import Plug.Conn
 
   alias __MODULE__.Table
-  alias Macaw.Plug.Ip
+  alias Macaw.Plug.{Fault, Ip}
 
   @periods %{second: 1_000_000, minute: 60_000_000, hour: 3_600_000_000}
 
@@ -42,36 +42,78 @@ defmodule Macaw.Plug.RateLimit do
 
   @type t :: %__MODULE__{id: term(), interval: pos_integer(), tolerance: non_neg_integer()}
 
+  @typedoc "What `init/1` answers and `call/2` takes."
+  @type config :: %{
+          limiter: t(),
+          key: :client_ip | {module(), atom()},
+          on_limit: nil | {module(), atom()},
+          now: :monotonic | (-> integer())
+        }
+
   @doc """
   A limiter: `id` names it, `rate: {count, :second | :minute | :hour}` is its
   average, and `burst` (default `count`) the most requests it takes at once.
-  Raises on a rate it can't honor, naming it.
+  `{:ok, limiter}`, or `{:error, faults}` naming every option it can't honor
+  (`Macaw.Plug.Fault`).
   """
-  @spec new(term(), keyword()) :: t()
-  def new(id, opts) do
-    {count, period} = Keyword.fetch!(opts, :rate)
-    burst = Keyword.get(opts, :burst, count)
+  @spec new(term(), keyword()) :: {:ok, t()} | {:error, [Fault.t()]}
+  def new(id, opts) when is_list(opts) do
+    rate = rate(Keyword.fetch(opts, :rate))
+    burst = burst(Keyword.fetch(opts, :burst))
 
-    unless is_integer(count) and count > 0 and Map.has_key?(@periods, period),
-      do:
-        raise(
-          ArgumentError,
-          "rate: #{inspect({count, period})} is not {count, :second | :minute | :hour}"
-        )
+    case {rate, burst} do
+      {{:ok, count, period}, {:ok, burst}} ->
+        interval = max(1, div(@periods[period], count))
+        burst = if burst == :count, do: count, else: burst
+        {:ok, %__MODULE__{id: id, interval: interval, tolerance: (burst - 1) * interval}}
 
-    unless is_integer(burst) and burst > 0,
-      do: raise(ArgumentError, "burst: #{inspect(burst)} is not a positive integer")
-
-    interval = max(1, div(@periods[period], count))
-    %__MODULE__{id: id, interval: interval, tolerance: (burst - 1) * interval}
+      _ ->
+        {:error, for({:error, fault} <- [rate, burst], do: fault)}
+    end
   end
+
+  def new(_id, opts), do: {:error, [not_keyword(opts)]}
+
+  @doc """
+  `new/2`, or an `ArgumentError` with every fault's words: a limiter written
+  in a host's code.
+  """
+  @spec new!(term(), keyword()) :: t()
+  def new!(id, opts) do
+    case new(id, opts) do
+      {:ok, limiter} -> limiter
+      {:error, faults} -> raise ArgumentError, Fault.message(faults)
+    end
+  end
+
+  defp rate(:error),
+    do: {:error, {[:rate], :required, "rate: is required, {count, :second | :minute | :hour}"}}
+
+  defp rate({:ok, {count, period}})
+       when is_integer(count) and count > 0 and is_map_key(@periods, period),
+       do: {:ok, count, period}
+
+  defp rate({:ok, other}),
+    do:
+      {:error,
+       {[:rate], :invalid, "rate: #{inspect(other)} is not {count, :second | :minute | :hour}"}}
+
+  defp burst(:error), do: {:ok, :count}
+  defp burst({:ok, burst}) when is_integer(burst) and burst > 0, do: {:ok, burst}
+
+  defp burst({:ok, other}),
+    do: {:error, {[:burst], :invalid, "burst: #{inspect(other)} is not a positive integer"}}
+
+  defp not_keyword(opts),
+    do: {[], :invalid, "options: #{inspect(opts)} is not a keyword list"}
 
   @doc """
   Takes a slot for `key` at `now` (monotonic microseconds, default the
   clock): `:ok`, or `{:error, seconds_to_wait}`, at least 1.
   """
   @spec check(t(), term(), integer()) :: :ok | {:error, pos_integer()}
-  def check(%__MODULE__{} = limiter, key, now \\ System.monotonic_time(:microsecond)) do
+  def check(%__MODULE__{} = limiter, key, now \\ System.monotonic_time(:microsecond))
+      when is_integer(now) do
     row_key = {limiter.id, key}
 
     case :ets.lookup(Table, row_key) do
@@ -95,17 +137,80 @@ defmodule Macaw.Plug.RateLimit do
     end
   end
 
+  @doc """
+  The plug's config from its options (`:id`, `:rate`, `:burst`, `:key`,
+  `:on_limit`, `:now`): `{:ok, config}`, or `{:error, faults}` naming every
+  option that is wrong (`Macaw.Plug.Fault`).
+  """
+  @spec config(keyword()) :: {:ok, config()} | {:error, [Fault.t()]}
+  def config(opts) when is_list(opts) do
+    key = Keyword.get(opts, :key, :client_ip)
+    on_limit = Keyword.get(opts, :on_limit)
+    now = Keyword.get(opts, :now, :monotonic)
+    rest = check_key(key) ++ check_on_limit(on_limit) ++ check_now(now)
+
+    case {Keyword.fetch(opts, :id), rest} do
+      {{:ok, id}, rest} ->
+        case {new(id, opts), rest} do
+          {{:ok, limiter}, []} ->
+            {:ok, %{limiter: limiter, key: key, on_limit: on_limit, now: now}}
+
+          {{:ok, _limiter}, rest} ->
+            {:error, rest}
+
+          {{:error, faults}, rest} ->
+            {:error, faults ++ rest}
+        end
+
+      {:error, rest} ->
+        missing = {[:id], :required, "id: is required, a term naming the limiter"}
+        {:error, [missing | limiter_faults(opts)] ++ rest}
+    end
+  end
+
+  def config(opts), do: {:error, [not_keyword(opts)]}
+
+  @doc """
+  `config/1`, or an `ArgumentError` with every fault's words: what `init/1`
+  answers, so a pipeline with bad options fails where it is built.
+  """
+  @spec config!(keyword()) :: config()
+  def config!(opts) do
+    case config(opts) do
+      {:ok, config} -> config
+      {:error, faults} -> raise ArgumentError, Fault.message(faults)
+    end
+  end
+
+  defp limiter_faults(opts) do
+    case new(nil, opts) do
+      {:ok, _limiter} -> []
+      {:error, faults} -> faults
+    end
+  end
+
+  defp check_key(:client_ip), do: []
+  defp check_key({m, f}) when is_atom(m) and is_atom(f), do: []
+
+  defp check_key(other),
+    do: [{[:key], :invalid, "key: #{inspect(other)} is not :client_ip or {module, function}"}]
+
+  defp check_on_limit(nil), do: []
+  defp check_on_limit({m, f}) when is_atom(m) and is_atom(f), do: []
+
+  defp check_on_limit(other),
+    do: [{[:on_limit], :invalid, "on_limit: #{inspect(other)} is not {module, function}"}]
+
+  defp check_now(:monotonic), do: []
+  defp check_now(now) when is_function(now, 0), do: []
+
+  defp check_now(other),
+    do: [{[:now], :invalid, "now: #{inspect(other)} is not :monotonic or a zero-arity function"}]
+
   @impl true
   # Plug may run init/1 at compile time and embed its result, so the clock
   # is resolved in call/2; a test may pass `now: fun`.
-  def init(opts) do
-    %{
-      limiter: new(Keyword.fetch!(opts, :id), opts),
-      key: Keyword.get(opts, :key, :client_ip),
-      on_limit: Keyword.get(opts, :on_limit),
-      now: Keyword.get(opts, :now, :monotonic)
-    }
-  end
+  def init(opts), do: config!(opts)
 
   @impl true
   def call(conn, %{limiter: limiter} = opts) do

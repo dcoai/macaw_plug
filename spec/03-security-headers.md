@@ -15,7 +15,7 @@ default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; f
 - The directives are in that order, each `name value`, joined by `"; "`.
 - It contains no `'unsafe-inline'` and no `'unsafe-eval'`.
 
-`Macaw.Plug.SecurityHeaders.policy/2` renders a policy from directives (a keyword list, the defaults when omitted) and script hashes (none when omitted). A directive's name is its key with `_` written as `-` (`img_src` is `img-src`).
+`Macaw.Plug.SecurityHeaders.policy/2` renders a policy from directives (a keyword list, the defaults when omitted) and script hashes (none when omitted): `{:ok, policy}`, or `{:error, faults}` for a directive that isn't `{atom, string}` or a hash that isn't a string ([00 §5](00-overview.md#plug-errors)); `Macaw.Plug.SecurityHeaders.policy!/2` answers the string or raises `ArgumentError` with the faults' words. A directive's name is its key with `_` written as `-` (`img_src` is `img-src`).
 
 ```test:headers-default-policy
 with no options the policy is exactly the string above, and contains no "unsafe"
@@ -26,7 +26,7 @@ with no options the policy is exactly the string above, and contains no "unsafe"
 **A directive changes only by naming it:** `csp: [img_src: "'self' https://tiles.example"]` replaces `img-src`'s value and nothing else, so every loosening is visible in the host's code. An override:
 - **replaces the directive where it stands,** so the policy keeps one order whatever is changed;
 - of a directive the defaults lack (`worker_src`, say) is **added after the defaults,** in the order given;
-- is `{atom, string}`; anything else raises `ArgumentError` at `init/1`, `"csp: <entry> is not {directive, value}"`.
+- is `{atom, string}`, its value holding no line break; anything else is a fault of `config/1` at its index (§4), `"csp: <entry> is not {directive, value}"` or `"csp: <entry> holds a line break"`, and `init/1` raises `ArgumentError` with those words.
 
 An override may tighten or loosen a directive; the plug doesn't judge the value. (The work item asked that an override could tighten while the default stays closed; the merged code takes any value, so loosening is allowed and visible by name, macaw_compose#45.)
 
@@ -70,7 +70,7 @@ under preset: :compatible a hash writes no script-src; with csp: [default_src: "
 
 ## 4. When the headers are written {#plug-headers-call}
 
-`Macaw.Plug.SecurityHeaders.init/1` takes `:preset` (§7), `:csp` (§2), `:csp_mode` (§8), `:permissions` (§9), `:headers` (§6) and `:hsts` (§5). **Any other option raises** `ArgumentError` at `init/1`, naming the entry and listing the options: a misspelled option would otherwise leave its default in place without a word (#1). `Macaw.Plug.SecurityHeaders.call/2` keeps any hashes already added to the conn (`put_script_hash/2` may run before the plug, macaw_compose#69) and registers a `register_before_send` callback; nothing is written until the response is sent. Then, in this order:
+`Macaw.Plug.SecurityHeaders.init/1` takes `:preset` (§7), `:csp` (§2), `:csp_mode` (§8), `:permissions` (§9), `:headers` (§6) and `:hsts` (§5). `Macaw.Plug.SecurityHeaders.config/1` takes the same options and answers `{:ok, config}`, or `{:error, faults}` naming every option that is wrong ([00 §5](00-overview.md#plug-errors)); `Macaw.Plug.SecurityHeaders.config!/1` answers the config or raises `ArgumentError` with the faults' words, one per line, and `init/1` answers `config!/1`. **Any other option is a fault,** `{[index], :unknown_option, words}`, its words naming the entry and listing the options, so `init/1` raises on it: a misspelled option would otherwise leave its default in place without a word (#1). `Macaw.Plug.SecurityHeaders.call/2` keeps any hashes already added to the conn (`put_script_hash/2` may run before the plug, macaw_compose#69) and registers a `register_before_send` callback; nothing is written until the response is sent. Then, in this order:
 1. the policy, from the directives and every hash added by then, before or after the plug ran, under the header `csp_mode:` names (§8; none with `:off`);
 2. the headers: the standard headers (§6), the Permissions-Policy (§9) and, over https, `strict-transport-security` (§5), with the host's replacements and removals (`headers:`) applied to all of them alike.
 
@@ -109,7 +109,7 @@ with no options, a response's before_send work costs at most 500 reductions over
 
 Over https (`conn.scheme == :https`) the response carries `strict-transport-security`, `max-age=31536000` by default. Over http it carries none, since a browser ignores it there. Behind a TLS-terminating proxy, `conn.scheme` is https only if the host rewrites it (`Plug.RewriteOn`, say).
 
-`hsts:` sets the default value; a value that is not a string (`nil`, `false`) turns HSTS off. **HSTS is one of the headers** (macaw_compose#69): over https, an entry for `strict-transport-security` in `headers:` replaces it, and `nil` removes it, as for any header (§6). Over http it is never sent, whatever `headers:` says.
+`hsts:` sets the default value; a value that is not a string (`nil`, `false`) turns HSTS off, and a string holding a line break is a fault of `config/1` (§4). **HSTS is one of the headers** (macaw_compose#69): over https, an entry for `strict-transport-security` in `headers:` replaces it, and `nil` removes it, as for any header (§6). Over http it is never sent, whatever `headers:` says.
 
 ```test:headers-hsts-via-headers
 over https, headers: %{"strict-transport-security" => nil} sends none, and => "max-age=60" sends max-age=60
@@ -133,7 +133,7 @@ Every response also carries:
 
 That is the strict preset's set; the compatible preset's is in §7.
 
-`headers: %{"name" => value}` changes them by name: **a value replaces** the header, **`nil` removes it**, and a name not in the table **adds** a header. Names are lower-case, as Plug requires. `headers:` applies after `permissions:` is rendered, so `headers: %{"permissions-policy" => …}` replaces the whole rendered policy, and `nil` removes it.
+`headers: %{"name" => value}` changes them by name: **a value replaces** the header, **`nil` removes it**, and a name not in the table **adds** a header. Names are lower-case, as Plug requires. A name that isn't, a value that is neither a string nor `nil`, a line break in either, or `headers:` that isn't a map, is a fault of `config/1` (§4): Plug would refuse it on every response. `headers:` applies after `permissions:` is rendered, so `headers: %{"permissions-policy" => …}` replaces the whole rendered policy, and `nil` removes it.
 
 ```test:headers-standard
 with no options each header of the table has its value
@@ -163,7 +163,7 @@ headers: %{"permissions-policy" => "x=()"} with permissions: [geolocation: :self
 
 It sends no `x-frame-options`, no `cross-origin-opener-policy` and no `permissions-policy`: its directives are those two and its features none (§9). A directive named in `csp:` replaces one of the two or is added after them; a feature in `permissions:` starts a Permissions-Policy.
 
-Any other preset raises `ArgumentError` at `init/1`, `"preset: <value> is not :strict or :compatible"`.
+Any other preset is a fault of `config/1` (§4), `"preset: <value> is not :strict or :compatible"`, which `init/1` raises as an `ArgumentError`.
 
 ```test:headers-preset-compatible
 preset: :compatible sends exactly the four headers of the table over http, and strict-transport-security too over https
@@ -185,7 +185,7 @@ init(preset: :loose) raises ArgumentError matching "preset: :loose"
 - **`:report_only`** writes the same policy, hashes included, as `content-security-policy-report-only`, and no `content-security-policy`: the browser blocks nothing and reports each violation, in its console and, if the host names a directive for it, to the host (`csp: [report_uri: "/csp-reports"]`). Browsers ignore `frame-ancestors` in a report-only policy, so framing is still governed by `x-frame-options` (§6).
 - **`:off`** writes no policy header. `put_script_hash/2` still works, and its hashes are unused.
 
-The other headers are the same in every mode. Any other mode raises `ArgumentError` at `init/1`, `"csp_mode: <value> is not :enforce, :report_only or :off"`.
+The other headers are the same in every mode. Any other mode is a fault of `config/1` (§4), `"csp_mode: <value> is not :enforce, :report_only or :off"`, which `init/1` raises as an `ArgumentError`.
 
 ```test:headers-mode-report-only
 csp_mode: :report_only sends the default policy, with a hash added, as content-security-policy-report-only, and no content-security-policy
@@ -207,11 +207,11 @@ init(csp_mode: :block) raises ArgumentError matching "csp_mode: :block"
 - is `{feature, allowlist}`, with the feature an atom of lower-case letters, digits and `_`, written with `_` as `-` (`display_capture` is `display-capture`);
 - has an allowlist of `:none` (`()`), `:self` (`(self)`), `:all` (`*`), or a list of `:self` and origins, written in order inside parentheses, each origin quoted: `[:self, "https://meet.example"]` is `(self "https://meet.example")`. An origin is `http://` or `https://`, a host of letters, digits, `.` and `-`, and an optional port, with nothing after it.
 
-Anything else raises `ArgumentError` at `init/1`: `"permissions: <entry> is not {feature, allowlist}"`, or for an origin, `"permissions: <entry>: <origin> is not an http(s) origin"`.
+Anything else is a fault of `config/1` at its index (§4), which `init/1` raises as an `ArgumentError`: `"permissions: <entry> is not {feature, allowlist}"`, or for an origin, `"permissions: <entry>: <origin> is not an http(s) origin"`.
 
 The features render as `feature=allowlist`, joined by `", "`. When no feature is left (the compatible preset, or every one removed), no `permissions-policy` header is sent.
 
-`Macaw.Plug.SecurityHeaders.permissions_policy/1` renders a policy from entries (the strict defaults when omitted), and raises as `init/1` does on an entry it can't render.
+`Macaw.Plug.SecurityHeaders.permissions_policy/1` renders a policy from entries (the strict defaults when omitted), `{:ok, policy}`, or `{:error, faults}` with the same words for every entry it can't render, a `nil` allowlist among them; `Macaw.Plug.SecurityHeaders.permissions_policy!/1` answers the string or raises `ArgumentError` with them.
 
 ```test:headers-permissions-replace
 permissions: [geolocation: :self] gives "camera=(), microphone=(), geolocation=(self), payment=(), usb=()"
