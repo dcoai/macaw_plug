@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `mix hex.publish` first runs the family's drift check, `elixir ci/vendored.exs --reference`, so a vendored CI script edited here, missing or behind claude-tools' `macaw_ci/` stops a release, naming the file; CI's `vendored` job checks every copy against `ci/vendored_manifest.exs`. `ci/rules.exs` is re-vendored to the family's current copy (#8).
 - **Breaking: errors are values** (spec/00 §5, #7). A public function that can fail on its input answers `{:ok, value}` or `{:error, faults}`, every fault a `Macaw.Plug.Fault` `{path, reason, words}`, and raises only as its `!` twin:
   - `Macaw.Plug.RateLimit.new/2` answers `{:ok, limiter}` or `{:error, faults}`; `new!/2` is the old raising form (a missing `rate:` is now an `ArgumentError`, not a `KeyError`);
   - `Macaw.Plug.SecurityHeaders.policy/2` and `permissions_policy/1` answer `{:ok, string}` or `{:error, faults}`; `policy!/2` and `permissions_policy!/1` answer the string;

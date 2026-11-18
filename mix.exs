@@ -13,8 +13,15 @@ defmodule Macaw.Plug.MixProject do
       deps: deps(),
       # test/support holds files a test requires, never a test itself (#15).
       test_ignore_filters: [&String.starts_with?(&1, "test/support/")],
-      # A Hex package is built only from the clean, pushed release tag (dco-tek/macaw/macaw#190).
-      aliases: ["hex.publish": ["cmd elixir ci/release_guard.exs #{@version}", "hex.publish"]],
+      # A publish has every vendored family script the reference's current one (#8,
+      # spec/00 §6), and is of the clean, pushed release tag (dco-tek/macaw/macaw#190).
+      aliases: [
+        "hex.publish": [
+          "cmd elixir ci/vendored.exs --reference",
+          "cmd elixir ci/release_guard.exs #{@version}",
+          "hex.publish"
+        ]
+      ],
       description:
         "Request guards for Plug hosts: the client address behind trusted proxies, rate limiting, security headers.",
       source_url: @source_url,

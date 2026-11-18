@@ -72,3 +72,15 @@ property: ClientIp.call/2 behind a trusted proxy, over generated X-Forwarded-For
 ```test:errors-value-twins
 RateLimit.new/2, SecurityHeaders.policy/2 and permissions_policy/1 answer {:error, faults} at the right paths where new!/2, policy!/2 and permissions_policy!/1 raise ArgumentError with those faults' words, and answer {:ok, value} where the twin answers value
 ```
+
+## 6. Vendored CI scripts {#plug-vendored}
+
+**The family's CI scripts are vendored, and a drifted copy fails** (#8, as macaw_layers#38 and macaw_data#165). `ci/advisories.exs`, `ci/raises.exs`, `ci/release_guard.exs`, `ci/rules.exs`, `ci/spec_links.exs` and `ci/stress.exs` are copied byte for byte from claude-tools' `macaw_ci/`, the family's reference, because CI can't reach it. A copy drifts two ways, and each is caught where it can be seen:
+- **edited here:** `ci/vendored_manifest.exs` holds each copy's SHA-256 as vendored, and CI's `vendored` job (`elixir ci/vendored.exs`) fails on a listed copy that is missing or differs from its hash, and on a manifest that lists none;
+- **left behind:** a reference that moved on is seen only where the reference is, so `mix hex.publish` first runs `elixir ci/vendored.exs --reference` (the reference at `$MACAW_CI_REFERENCE`, else `~/Projects/claude-tools/macaw_ci`, resolved by the script, never written in `mix.exs`), before the release guard. A family script not vendored, a vendored one the family dropped and a copy unlike the reference's each stop the release, naming the file, and so does a reference that isn't there: never a skipped check.
+
+`elixir ci/vendored.exs --vendor` copies the reference in and rewrites the manifest, so the manifest is never edited by hand. `ci/vendored.exs` is macaw_data's script, copied here, not a family copy.
+
+```test:plug-vendored-checks
+this library's copies are the ones its manifest names and the manifest lists every family script; --vendor writes copies and a manifest both checks pass; an edited copy, a missing one and an empty manifest fail in CI; at a release a reference that moved on, gained a script or dropped one fails, and an absent reference fails
+```
