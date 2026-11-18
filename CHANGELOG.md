@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `Macaw.Plug.RateLimit.Table` takes `:clock` and `:notify`: its sweeps run at the clock given, and each is announced to the pid given as `{Macaw.Plug.RateLimit.Table, :swept, count}`. `sweep/0` now sweeps at the table's clock, through the table process. The table's tests wait on the announcement instead of polling, and read no system clock (#10).
 - `Macaw.Plug.SecurityHeaders` builds its policy and headers once, at `init/1`: a response writes the binary `init/1` rendered (with its script hashes joined in where they go) and merges a constant header list, byte for byte what it wrote before, at about half the reductions per response (#15).
 - **Behavior change:** `Macaw.Plug.RateLimit`'s default `:client_ip` key counts an IPv6 client by its /64 prefix, so every address in one /64 shares one bucket and the table holds a row per /64 seen; an IPv4 client, or an IPv4-mapped IPv6 one as its IPv4, is counted by its address as before (#16).
 - surfex `~> 0.11.0` (dev and test only): `mix surfex.status` reports exactly what it did under 0.10.0; `.surfex.exs` passes 0.11's key validation unchanged (#6).

@@ -10,6 +10,11 @@ defmodule Macaw.Plug.RateLimit.TableTest do
 
   @second 1_000_000
 
+  # Rows no monotonic reading can fall on the wrong side of: the clock counts native
+  # units in a signed 64 bits, so in microseconds it stays well inside ±2^62.
+  @before_any -Bitwise.bsl(1, 62)
+  @after_any Bitwise.bsl(1, 62)
+
   defp limiter(opts), do: RateLimit.new(make_ref(), opts)
 
   @tag verifies: "plug-rate-check"
@@ -36,8 +41,8 @@ defmodule Macaw.Plug.RateLimit.TableTest do
     assert :ets.info(Table, :read_concurrency)
     assert :ets.info(Table, :write_concurrency)
 
-    # the sweep runs every minute by default
-    assert :sys.get_state(Table) == 60_000
+    # the sweep runs every minute by default, at the monotonic clock, announced to no one
+    assert %{every: 60_000, notify: nil} = :sys.get_state(Table)
 
     l = limiter(rate: {1, :second})
     for key <- [:a, :b], do: RateLimit.check(l, key, 0)
@@ -53,10 +58,10 @@ defmodule Macaw.Plug.RateLimit.TableTest do
     start_supervised!(Table)
     assert :ets.info(Table, :size) == 0
 
-    # sweep/0 sweeps at the clock's now (on the fresh table, where every row is relative to it)
-    now = System.monotonic_time(:microsecond)
-    RateLimit.check(l, :passed, now - 10 * @second)
-    RateLimit.check(l, :ahead, now + 10 * @second)
+    # sweep/0 sweeps at the monotonic clock by default: a row before any monotonic time
+    # goes, one after any stays (on the fresh table, so nothing else is swept)
+    RateLimit.check(l, :passed, @before_any)
+    RateLimit.check(l, :ahead, @after_any)
     assert Table.sweep() == 1
     assert :ets.lookup(Table, {l.id, :passed}) == []
     assert [_] = :ets.lookup(Table, {l.id, :ahead})
@@ -64,26 +69,35 @@ defmodule Macaw.Plug.RateLimit.TableTest do
     assert RateLimit.check(l, :c, 10 * @second) == :ok
   end
 
-  @tag verifies: "plug-rate-table"
-  test "the table sweeps itself every :sweep_every milliseconds" do
-    start_supervised!({Table, sweep_every: 10})
+  @tag verifies: "rate-table-clock-notify"
+  test "sweep/0 sweeps at the table's :clock, and each sweep is announced to :notify" do
+    start_supervised!(
+      {Table, sweep_every: 3_600_000, clock: fn -> 5 * @second end, notify: self()}
+    )
 
     l = limiter(rate: {1, :second})
-    RateLimit.check(l, :idle, System.monotonic_time(:microsecond) - 10 * @second)
-    assert [_] = :ets.lookup(Table, {l.id, :idle})
+    RateLimit.check(l, :passed, 0)
+    RateLimit.check(l, :ahead, 10 * @second)
 
-    assert swept?({l.id, :idle}, 100)
+    assert Table.sweep() == 1
+    assert_received {Table, :swept, 1}
+    assert :ets.lookup(Table, {l.id, :passed}) == []
+    assert [_] = :ets.lookup(Table, {l.id, :ahead})
   end
 
-  # Polls for at most `tries` × 10 ms, so a slow machine fails the test rather than hangs it.
-  defp swept?(_row_key, 0), do: false
+  @tag verifies: "plug-rate-table"
+  test "the table sweeps itself every :sweep_every milliseconds" do
+    start_supervised!({Table, sweep_every: 10, clock: fn -> 5 * @second end, notify: self()})
 
-  defp swept?(row_key, tries) do
-    if :ets.lookup(Table, row_key) == [] do
-      true
-    else
-      Process.sleep(10)
-      swept?(row_key, tries - 1)
-    end
+    l = limiter(rate: {1, :second})
+    RateLimit.check(l, :idle, 0)
+
+    # its own sweeps are announced: sweeps that ran before the row was written found
+    # nothing, and the first after it deletes it
+    assert_receive {Table, :swept, 1}, 5_000
+    assert :ets.lookup(Table, {l.id, :idle}) == []
+
+    # and it keeps sweeping
+    assert_receive {Table, :swept, 0}, 5_000
   end
 end

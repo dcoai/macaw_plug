@@ -117,7 +117,15 @@ There is no setting for the prefix. A /64 is what one network holds, so the plug
 
 `Macaw.Plug.RateLimit.Table` owns the limiters' ETS table, `Macaw.Plug.RateLimit.Table` (named, public, a set, with read and write concurrency). A host starts it once in its supervision tree, before any limiter is checked (`Macaw.Plug.RateLimit.Table.start_link/1`, registered under its module name). The table lives as long as that process; a restart starts it empty, so every key has its full burst again.
 
-**The sweep keeps memory to the active keys.** A key whose TAT has passed has its full burst again, so it is the same as an absent key. `Macaw.Plug.RateLimit.Table.sweep/1` deletes every row whose TAT is before `now` (monotonic microseconds, default the clock) and returns how many it deleted. The table runs it every `:sweep_every` milliseconds (default one minute). exio's table only grew (macaw_compose#44).
+**The sweep keeps memory to the active keys.** A key whose TAT has passed has its full burst again, so it is the same as an absent key. `Macaw.Plug.RateLimit.Table.sweep/1` deletes every row whose TAT is before `now` (monotonic microseconds) and returns how many it deleted. The table runs it every `:sweep_every` milliseconds (default one minute), at its clock. exio's table only grew (macaw_compose#44).
+
+The table takes two more options, so a test drives its time and waits on its sweep instead of sleeping and reading the system's clock (#10):
+- **`:clock`**, a zero-arity function returning monotonic microseconds, `System.monotonic_time(:microsecond)` by default: the now of every sweep the table runs. `Macaw.Plug.RateLimit.Table.sweep/0` asks the table to sweep at its clock now, and returns how many it deleted;
+- **`:notify`**, a pid: after each sweep the table runs, its own or `sweep/0`'s, the pid is sent `{Macaw.Plug.RateLimit.Table, :swept, count}`. None by default.
+
+```test:rate-table-clock-notify
+with clock: fn -> 5 s end and notify: self(), a row at TAT 1 s is deleted and one at 11 s kept by sweep/0, which answers 1 and is announced as {Macaw.Plug.RateLimit.Table, :swept, 1}
+```
 
 A sweep racing a check is safe: the check's compare-and-swap (§1.1) finds the row gone and decides again, as for a key never seen.
 
