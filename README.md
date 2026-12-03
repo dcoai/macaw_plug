@@ -2,7 +2,13 @@
 
 # macaw_plug
 
-> **This software is a very early release, and not ready for general use.**
+> **Retired: macaw_plug has merged into [macaw_host](https://github.com/dcoai/macaw_host).** Every module below moved there, under the same name and unchanged in what it answers. Both macaw_plug versions on Hex are retired. To migrate, replace the dependency; no code changes:
+>
+> ```elixir
+> {:macaw_host, "~> 0.4.0"},   # was {:macaw_plug, "~> 0.2.0"}
+> ```
+>
+> This repository receives no further changes; its issues continue in macaw_host.
 
 Public home: [github.com/dcoai/macaw_plug](https://github.com/dcoai/macaw_plug) · Docs: [hexdocs.pm](https://hexdocs.pm/macaw_plug)
 
